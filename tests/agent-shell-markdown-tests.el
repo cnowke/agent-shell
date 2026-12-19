@@ -437,6 +437,24 @@
                    (" title" (agent-shell-markdown-header-2))
                    ("\n" nil)))))
 
+(ert-deftest agent-shell-markdown-convert-header-flush-against-source-block ()
+  ;; A header with no blank line before a fence keeps its title, and
+  ;; the fence still renders as a panel (issue #947).
+  (dolist (case '(("# H\n```org\nB\n```\n" "H" agent-shell-markdown-header-1)
+                  ("###### H\n```org\nB\n```\n" "H" agent-shell-markdown-header-6)
+                  ("> # H\n```org\nB\n```\n" "> H" agent-shell-markdown-header-1)
+                  ("```sh\nls\n```\n# H\n```org\nB\n```\n" "H"
+                   agent-shell-markdown-header-1)))
+    (ert-info ((format "Markdown: %S" (car case)))
+      (let ((s (agent-shell-markdown-convert (car case))))
+        (should (string-search (concat (nth 1 case) "\n") s))
+        (should (memq (nth 2 case)
+                      (ensure-list (get-text-property (string-search "H" s)
+                                                      'face s))))
+        (should-not (string-search "```" s))
+        (should (get-text-property (string-search "B" s)
+                                   'agent-shell-markdown-source-block-rendered s))))))
+
 (ert-deftest agent-shell-markdown-convert-fenced-block-protects-markup ()
   (should (equal (agent-shell-markdown--deconstruct
                   (agent-shell-markdown-convert
@@ -679,6 +697,55 @@ it is still picked up by the bare-URL linkifier."
                                      'agent-shell-ui-section nil))))
       (delete-file image-file))))
 
+(ert-deftest agent-shell-markdown-previews-padded-test ()
+  "Test previews alone on a line get a single blank line on each side.
+Two in a row share one blank line, an existing blank line isn't
+doubled, an image inside prose isn't padded, and the gap below waits
+for the next line to stream in."
+  (let ((first (make-temp-file "agent-shell-test" nil ".svg"))
+        (second (make-temp-file "agent-shell-test" nil ".svg")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _d) t))
+                  ((symbol-function 'image-supported-file-p) (lambda (_f) t))
+                  ((symbol-function 'create-image)
+                   (lambda (&rest _) '(image :type svg :fake t)))
+                  ((symbol-function 'image-flush) (lambda (&rest _) nil)))
+          ;; Bare paths and `![alt](url)' markup alike.
+          (with-temp-buffer
+            (insert (format "Here:\n%s\n![b](%s)\nDone.\n" first second))
+            (agent-shell-markdown-replace-markup :force t)
+            (should (equal (format "Here:\n\n%s\n\nb\n\nDone.\n" first)
+                           (buffer-substring-no-properties (point-min) (point-max))))
+            ;; Idempotent.
+            (agent-shell-markdown-replace-markup :force t)
+            (should (equal (format "Here:\n\n%s\n\nb\n\nDone.\n" first)
+                           (buffer-substring-no-properties (point-min) (point-max)))))
+          ;; Existing blank lines are kept, not doubled.
+          (with-temp-buffer
+            (insert (format "Here:\n\n%s\n\nDone.\n" first))
+            (agent-shell-markdown-replace-markup :force t)
+            (should (equal (format "Here:\n\n%s\n\nDone.\n" first)
+                           (buffer-substring-no-properties (point-min) (point-max)))))
+          ;; An image inside prose is left as is.
+          (with-temp-buffer
+            (insert (format "see ![a](%s) here\nnext\n" first))
+            (agent-shell-markdown-replace-markup :force t)
+            (should (equal "see a here\nnext\n"
+                           (buffer-substring-no-properties (point-min) (point-max)))))
+          ;; Streaming: the gap below arrives with the next line.
+          (with-temp-buffer
+            (insert (format "Here:\n%s\n" first))
+            (agent-shell-markdown-replace-markup)
+            (should (equal (format "Here:\n\n%s\n" first)
+                           (buffer-substring-no-properties (point-min) (point-max))))
+            (goto-char (point-max))
+            (insert "Done.\n")
+            (agent-shell-markdown-replace-markup)
+            (should (equal (format "Here:\n\n%s\n\nDone.\n" first)
+                           (buffer-substring-no-properties (point-min) (point-max))))))
+      (delete-file first)
+      (delete-file second))))
+
 (ert-deftest agent-shell-markdown-image-hints-open-key ()
   ;; A rendered image gives no hint that it's actionable beyond the hand
   ;; pointer, which only the mouse sees, so entering it echoes whichever
@@ -700,8 +767,19 @@ it is still picked up by the bare-URL linkifier."
             (goto-char (point-min))
             (funcall (seq-first (get-text-property (point) 'cursor-sensor-functions))
                      nil nil 'entered)
-            (should (equal "Press RET to open image" echoed))))
+            (should (equal (concat "Press RET to open: "
+                                   (abbreviate-file-name image-file))
+                           echoed))))
       (delete-file image-file))))
+
+(ert-deftest agent-shell-markdown-image-hint-abbreviates-file-test ()
+  "Test `agent-shell-markdown--image-hint' shortens FILE under home to `~/'."
+  (let ((action (lambda () (interactive))))
+    (should (equal "Press RET to open: ~/report.pdf"
+                   (agent-shell-markdown--image-hint
+                    :action action
+                    :keymap (agent-shell-markdown--make-ret-binding-map action)
+                    :file (expand-file-name "report.pdf" "~"))))))
 
 (ert-deftest agent-shell-markdown-image-hints-resize-keys ()
   ;; Resizing is bound at mode level rather than on the image itself, so
@@ -732,7 +810,8 @@ it is still picked up by the bare-URL linkifier."
             (goto-char (point-min))
             (funcall (seq-first (get-text-property (point) 'cursor-sensor-functions))
                      nil nil 'entered)
-            (should (equal "Press RET to open image, +/-/0 to resize" echoed))))
+            (should (equal (format "Press RET to open: %s, +/-/0 to resize" (abbreviate-file-name image-file))
+                           echoed))))
       (delete-file image-file))))
 
 (ert-deftest agent-shell-markdown-image-hints-shell-resize-keys ()
@@ -765,7 +844,8 @@ it is still picked up by the bare-URL linkifier."
             (goto-char (point-min))
             (funcall (seq-first (get-text-property (point) 'cursor-sensor-functions))
                      nil nil 'entered)
-            (should (equal "Press RET to open image, +/-/0 to resize" echoed))))
+            (should (equal (format "Press RET to open: %s, +/-/0 to resize" (abbreviate-file-name image-file))
+                           echoed))))
       (delete-file image-file))))
 
 (ert-deftest agent-shell-markdown-image-file-path-hints-open-key ()
@@ -787,7 +867,9 @@ it is still picked up by the bare-URL linkifier."
             (goto-char (point-min))
             (funcall (seq-first (get-text-property (point) 'cursor-sensor-functions))
                      nil nil 'entered)
-            (should (equal "Press RET to open image" echoed))))
+            (should (equal (concat "Press RET to open: "
+                                   (abbreviate-file-name image-file))
+                           echoed))))
       (delete-file image-file))))
 
 (ert-deftest agent-shell-markdown-remote-image-link-hints-open-key ()
@@ -854,13 +936,13 @@ it is still picked up by the bare-URL linkifier."
           (with-temp-buffer
             (insert (format "![svg graphics](%s)\n" image-file))
             (agent-shell-markdown-replace-markup :render-images t)
-            (should (equal "Open image"
+            (should (equal (concat "Open: " (abbreviate-file-name image-file))
                            (get-text-property (point-min) 'help-echo))))
           ;; Same for a bare image path on its own line.
           (with-temp-buffer
             (insert (format "%s\n" image-file))
             (agent-shell-markdown-replace-markup :render-images t)
-            (should (equal "Open image"
+            (should (equal (concat "Open: " (abbreviate-file-name image-file))
                            (get-text-property (point-min) 'help-echo)))))
       (delete-file image-file))))
 
@@ -2163,6 +2245,8 @@ body
       (should (eq (get-text-property i 'face with-lang)
                   'agent-shell-markdown-source-block-language))
       (should (eq (get-text-property i 'pointer with-lang) 'hand))
+      (should (equal (get-text-property i 'help-echo with-lang)
+                     "Copy block"))
       (should (keymapp (get-text-property i 'keymap with-lang))))))
 
 (ert-deftest agent-shell-markdown-source-block-copy-hint-follows-binding ()
@@ -2701,6 +2785,47 @@ Outro"))))
     (should (equal (get-text-property (point-min) 'line-prefix)
                    agent-shell-markdown-list-line-prefix))))
 
+(ert-deftest agent-shell-markdown-list-wrap-prefix-follows-marker-and-depth ()
+  (with-temp-buffer
+    (let ((source "- Bullet
+123. Number
+  - Nested
+  123) Nested number
+")
+          (agent-shell-markdown-list-bullets '("A")))
+      (insert source)
+      (agent-shell-markdown-replace-markup)
+      (let ((prefixes
+             (save-excursion
+               (goto-char (point-min))
+               (seq-map (lambda (_)
+                          (prog1 (get-text-property (point) 'wrap-prefix)
+                            (forward-line 1)))
+                        '(bullet number nested-bullet nested-number)))))
+        (pcase-let ((`((space :width (,bullet . width)) (space :width (,number . width))
+                      (space :width (,nested-bullet . width))
+                      (space :width (,nested-number . width)))
+                     (seq-map (lambda (prefix) (get-text-property 0 'display prefix))
+                              prefixes)))
+          (should (< bullet number))
+          (should (< bullet nested-bullet))
+          (should (< number nested-number)))
+        (agent-shell-markdown-replace-markup :complete t)
+        (goto-char (point-min))
+        (dolist (prefix prefixes)
+          (should (equal prefix " "))
+          (should (equal (text-properties-at 0 prefix)
+                         (list 'display (get-text-property 0 'display prefix))))
+          (should (equal (get-text-property (point) 'wrap-prefix) prefix))
+          (save-excursion
+            (skip-chars-forward " ")
+            (skip-chars-forward "^ \n")
+            (should (equal (get-text-property (point) 'display)
+                           `(space :align-to ,(plist-get (cdr (get-text-property 0 'display prefix)) :width)))))
+          (forward-line 1))
+        (should (equal (agent-shell-markdown-reconstruct (point-min) (point-max))
+                       source))))))
+
 (ert-deftest agent-shell-markdown-list-framed-when-flush-against-prose ()
   ;; A list flush against prose gains a blank line on each side.  The
   ;; buffer text shows the rendered glyphs (base indent is display-only).
@@ -3230,9 +3355,9 @@ after" nil)))))
 
 (ert-deftest agent-shell-markdown-table-leaves-cell-link-keys-alone ()
   ;; Cells hold whatever the inline passes rendered, links included.  A
-  ;; table claims no keys and echoes no hint of its own (item navigation
-  ;; walks its cells like any other item), so a link sitting in a cell
-  ;; keeps both: RET opens it, and entering it says so.
+  ;; table's own keys go only where a cell binds none, and it carries no
+  ;; hint sensor, so a link sitting in a cell keeps both: RET opens it,
+  ;; and entering it says so.
   (let ((rendered (agent-shell-markdown-convert "| A | [docs](https://example.com) |
 |---|---|
 | 1 | 2 |"))
@@ -3761,9 +3886,9 @@ returns (agent-shell-markdown-table agent-shell-markdown-table-zebra)."
   ;; `agent-shell-markdown-table', which is what lets a face-remapping
   ;; setup pin a whole table by naming that one face.  It comes last in
   ;; the header and zebra inherit lists, so their own styling still
-  ;; wins, but first in the border's, so a font a theme sets on
-  ;; `font-lock-comment-face' can't size borders apart from the cells
-  ;; (issue #868).
+  ;; wins, but first in the border's, so a font set on the face
+  ;; supplying the border colour can't size borders apart from the
+  ;; cells (issue #868).
   (dolist (face '(agent-shell-markdown-table-header
                   agent-shell-markdown-table-zebra))
     (should (equal (seq-drop (face-attribute face :inherit) 1)
@@ -4200,6 +4325,192 @@ returns (agent-shell-markdown-table agent-shell-markdown-table-zebra)."
     (should (eq (char-after) ?2))
     (should-error (agent-shell-markdown-table-next-cell) :type 'user-error)))
 
+(ert-deftest agent-shell-markdown-table-cell-at-point-returns-whole-cell ()
+  ;; A wrapped cell yields its whole text from any of its lines, padding
+  ;; included, and borders yield nothing.
+  (let ((agent-shell-markdown-table-max-width-fraction 1.0))
+    (cl-letf (((symbol-function 'agent-shell-markdown--display-width)
+               (lambda (&optional _window) 30)))
+      (with-temp-buffer
+        (insert "| A | B |
+|---|---|
+| **short** | this is a much longer description |
+")
+        (agent-shell-markdown-replace-markup)
+        (goto-char (point-min))
+        (search-forward "short")
+        (should (equal (agent-shell-markdown-table-cell-at-point) "short"))
+        (search-forward "description")
+        (should (equal (agent-shell-markdown-table-cell-at-point)
+                       "this is a much longer description"))
+        (end-of-line)
+        (should-not (agent-shell-markdown-table-cell-at-point (1- (point))))))))
+
+(ert-deftest agent-shell-markdown-table-ret-copies-cell ()
+  ;; RET on a cell copies it, a click only moves point, and borders bind
+  ;; no keys of their own.
+  (with-temp-buffer
+    (insert "| A | B |
+|---|---|
+| 1 | two |
+")
+    (agent-shell-markdown-replace-markup)
+    (let ((kill-ring nil))
+      (goto-char (point-min))
+      (should-not (get-text-property (point) 'keymap))
+      (search-forward "two")
+      (should-not (lookup-key (get-text-property (point) 'keymap)
+                              [mouse-1]))
+      (should-not (get-text-property (point) 'pointer))
+      (call-interactively (lookup-key (get-text-property (point) 'keymap)
+                                      (kbd "RET")))
+      (should (equal (current-kill 0) "two")))))
+
+(ert-deftest agent-shell-markdown-handle-point-in-table-echoes-per-cell ()
+  ;; Landing on each cell echoes the copy key, unlogged, while staying
+  ;; in a cell or landing on a link in one echoes nothing of the table's.
+  (with-temp-buffer
+    (insert "| A | B |
+|---|---|
+| 1 | [docs](https://example.com) |
+")
+    (agent-shell-markdown-replace-markup)
+    (let ((echoed nil))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (format-string &rest args)
+                   (push (list (apply #'format format-string args)
+                               message-log-max)
+                         echoed))))
+        (goto-char (point-min))
+        (search-forward "A")
+        (agent-shell-markdown--handle-point-in-table)
+        (forward-char)
+        (agent-shell-markdown--handle-point-in-table)
+        (search-forward "B")
+        (agent-shell-markdown--handle-point-in-table)
+        (search-forward "doc")
+        (agent-shell-markdown--handle-point-in-table))
+      (should (equal (nreverse echoed)
+                     '(("Press RET to copy cell" nil)
+                       ("Press RET to copy cell" nil)))))))
+
+(ert-deftest agent-shell-markdown-source-block-ret-copies-from-anywhere ()
+  ;; RET copies a code block's body from anywhere in its panel, entering
+  ;; it says so, and only the label copies on a click.
+  (with-temp-buffer
+    (insert "```elisp
+(foo)
+```
+")
+    (agent-shell-markdown-replace-markup)
+    (let ((kill-ring nil)
+          (echoed nil))
+      (goto-char (point-min))
+      (search-forward "(foo")
+      (should-not (lookup-key (get-text-property (point) 'keymap) [mouse-1]))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (format-string &rest args)
+                   (setq echoed (apply #'format format-string args)))))
+        (funcall (seq-first (get-text-property (point)
+                                               'cursor-sensor-functions))
+                 nil nil 'entered))
+      (should (equal echoed "Press RET to copy block"))
+      (call-interactively (lookup-key (get-text-property (point) 'keymap)
+                                      (kbd "RET")))
+      (should (equal (current-kill 0) "(foo)"))
+      (goto-char (point-min))
+      (search-forward "elisp")
+      (should (lookup-key (get-text-property (point) 'keymap) [mouse-1])))))
+
+(ert-deftest agent-shell-markdown-echo-hint-waits-for-click-to-finish ()
+  ;; A hint echoed by a mouse press waits out the press, then shows
+  ;; after the release, unless the release echoed something of its own.
+  (let ((press `(down-mouse-1 ,(list (selected-window) 1 '(0 . 0) 0)))
+        (release `(mouse-1 ,(list (selected-window) 1 '(0 . 0) 0)))
+        (post-command-hook nil)
+        (agent-shell-markdown--pending-hint nil)
+        (shown nil)
+        (echoed nil))
+    (cl-letf (((symbol-function 'message)
+               (lambda (format-string &rest args)
+                 (push (apply #'format format-string args) echoed)))
+              ((symbol-function 'current-message)
+               (lambda () shown)))
+      (let ((last-input-event press))
+        (agent-shell-markdown--echo-hint "Press RET to copy quote")
+        (should-not echoed)
+        (run-hooks 'post-command-hook)
+        (should-not echoed))
+      (let ((last-input-event release))
+        (run-hooks 'post-command-hook))
+      (should (equal echoed '("Press RET to copy quote")))
+      (should-not post-command-hook)
+      ;; The release's own message wins over the hint.
+      (setq echoed nil
+            shown "Code block copied")
+      (let ((last-input-event press))
+        (agent-shell-markdown--echo-hint "Press RET to copy"))
+      (let ((last-input-event release))
+        (run-hooks 'post-command-hook))
+      (should-not echoed)
+      (should-not post-command-hook))))
+
+(ert-deftest agent-shell-markdown-table-cell-ranges-span-cell-area ()
+  ;; A cell spans its text and padding between its pipes, on every line
+  ;; of a wrapped row, and borders are no cell at all.
+  (let ((agent-shell-markdown-table-max-width-fraction 1.0))
+    (cl-letf (((symbol-function 'agent-shell-markdown--display-width)
+               (lambda (&optional _window) 30)))
+      (with-temp-buffer
+        (insert "| A | B |
+|---|---|
+| **short** | this is a much longer description |
+")
+        (agent-shell-markdown-replace-markup)
+        (let ((cell-lines (lambda (position)
+                            (seq-map (lambda (range)
+                                       (buffer-substring-no-properties
+                                        (car range) (cdr range)))
+                                     (agent-shell-markdown--table-cell-ranges
+                                      position)))))
+          (goto-char (point-min))
+          (search-forward "short")
+          (should (equal (funcall cell-lines (1- (point)))
+                         '(" short " "       ")))
+          (search-forward "description")
+          (should (equal (seq-map #'string-trim
+                                  (funcall cell-lines (1- (point))))
+                         '("this is a much" "longer description")))
+          (end-of-line)
+          (should-not (funcall cell-lines (1- (point)))))))))
+
+(ert-deftest agent-shell-markdown-highlight-table-cell-at-point-follows-point ()
+  ;; Moving into a cell highlights it, and leaving the table clears it.
+  (with-temp-buffer
+    (insert "| A | B |
+|---|---|
+| 1 | 2 |
+
+after
+")
+    (agent-shell-markdown-replace-markup)
+    (goto-char (point-min))
+    (search-forward "1")
+    (agent-shell-markdown--highlight-table-cell-at-point)
+    (should (equal (seq-map (lambda (overlay)
+                              (list (overlay-get overlay 'face)
+                                    (buffer-substring-no-properties
+                                     (overlay-start overlay)
+                                     (overlay-end overlay))))
+                            agent-shell-markdown--active-table-cell-overlays)
+                   '((agent-shell-markdown-table-active-cell " 1 "))))
+    (search-forward "after")
+    (agent-shell-markdown--highlight-table-cell-at-point)
+    (should-not agent-shell-markdown--active-table-cell-overlays)
+    (should-not (seq-filter (lambda (overlay)
+                              (overlay-get overlay 'face))
+                            (overlays-in (point-min) (point-max))))))
+
 (ert-deftest agent-shell-markdown-table-previous-cell-walks-cells-in-reverse ()
   (with-temp-buffer
     (insert "| A | B |
@@ -4361,8 +4672,8 @@ link's `keymap' can sit there, so carrying it would spread that one
 link's map over every cell (see
 `agent-shell-markdown--carry-properties').
 
-Plain cell text keeps no keymap of its own, leaving the buffer's own
-keys to navigate it."
+Plain cell text takes the table's own keymap, copying the cell rather
+than opening a link."
   (with-temp-buffer
     (insert "| Bag | Link |\n|---|---|\n| Wool | [wool.com](https://wool.com/x) |\n")
     (agent-shell-markdown-replace-markup)
@@ -4376,7 +4687,8 @@ keys to navigate it."
                           (kbd "RET"))))
     (goto-char (point-min))
     (should (search-forward "Wool" nil t))
-    (should-not (get-text-property (match-beginning 0) 'keymap))))
+    (should (eq (get-text-property (match-beginning 0) 'keymap)
+                agent-shell-markdown--table-cell-map))))
 
 (ert-deftest agent-shell-markdown-convert-table-in-fenced-block-untouched ()
   ;; A table inside a fenced block stays untouched (source-block body
@@ -4958,6 +5270,449 @@ which is stubbed here so the test exercises only the policy."
     (should-not (agent-shell-markdown--fetch-remote-image "file:///tmp/x.png" "/tmp/img-cache"))
     (should-not (agent-shell-markdown--fetch-remote-image "https://example.com/img?id=1" "/tmp/img-cache"))))
 
+(ert-deftest agent-shell-markdown--local-image-path-test ()
+  "Test `agent-shell-markdown--local-image-path'.
+
+Local paths pass through untouched.  A remote path is copied into the
+cache once per modification time; with no cache, or a failed copy, it
+yields nil."
+  (let ((cache (make-temp-file "agent-shell-image-cache" t))
+        (mtime '(26000 0))
+        (copies 0))
+    (unwind-protect
+        (progn
+          ;; Local: returned as is, nothing copied.
+          (cl-letf (((symbol-function 'copy-file)
+                     (lambda (&rest _) (error "Should not copy"))))
+            (should (equal (agent-shell-markdown--local-image-path
+                            :path "/tmp/a.png" :image-cache-directory cache)
+                           "/tmp/a.png")))
+          (cl-letf (((symbol-function 'file-remote-p) (lambda (&rest _) t))
+                    ((symbol-function 'file-attributes)
+                     (lambda (&rest _)
+                       (list nil 1 0 0 nil mtime nil 0 "-rw-r--r--" t 0 0)))
+                    ((symbol-function 'copy-file)
+                     (lambda (_from to &rest _)
+                       (setq copies (1+ copies))
+                       (with-temp-file to (insert "png")))))
+            ;; Remote: copied into the cache, keeping its extension.
+            (let ((first (agent-shell-markdown--local-image-path
+                          :path "/ssh:host:/tmp/a.png" :image-cache-directory cache)))
+              (should (string-prefix-p (file-name-as-directory cache) first))
+              (should (string-suffix-p ".png" first))
+              (should (file-exists-p first))
+              ;; Rendering again reuses the copy.
+              (should (equal (agent-shell-markdown--local-image-path
+                              :path "/ssh:host:/tmp/a.png" :image-cache-directory cache)
+                             first))
+              (should (= copies 1))
+              ;; An edited image is copied afresh.
+              (setq mtime '(26000 1))
+              (should-not (equal (agent-shell-markdown--local-image-path
+                                  :path "/ssh:host:/tmp/a.png" :image-cache-directory cache)
+                                 first))
+              (should (= copies 2)))
+            ;; No cache: remote images are not copied.
+            (should-not (agent-shell-markdown--local-image-path
+                         :path "/ssh:host:/tmp/b.png" :image-cache-directory nil))
+            (should (= copies 2)))
+          ;; A failed copy yields nil rather than signaling.
+          (cl-letf (((symbol-function 'file-remote-p) (lambda (&rest _) t))
+                    ((symbol-function 'file-attributes)
+                     (lambda (&rest _)
+                       (list nil 1 0 0 nil mtime nil 0 "-rw-r--r--" t 0 0)))
+                    ((symbol-function 'copy-file)
+                     (lambda (&rest _) (error "Connection lost"))))
+            (should-not (agent-shell-markdown--local-image-path
+                         :path "/ssh:host:/tmp/c.png" :image-cache-directory cache))))
+      (delete-directory cache t))))
+
+(defun agent-shell-markdown-tests--fake-document-handlers (&optional extensions)
+  "Return handlers taking EXTENSIONS (default pdf and key) with a fake :save.
+The :save writes a stand-in PNG, so rendering needs no real converter.
+Its :command is `emacs', which `executable-find' is stubbed to find."
+  (list (list (cons :command "emacs")
+              (cons :extensions (or extensions '("pdf" "key")))
+              (cons :save (lambda (_file png)
+                            (with-temp-file png (insert "png"))
+                            t)))))
+
+(defun agent-shell-markdown-tests--png-size (png)
+  "Return PNG's (WIDTH . HEIGHT), read off its header."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally png nil 16 24)
+    (let ((number (lambda (from)
+                    (seq-reduce (lambda (total byte) (+ (* total 256) byte))
+                                (buffer-substring from (+ from 4)) 0))))
+      (cons (funcall number 1) (funcall number 5)))))
+
+(ert-deftest agent-shell-markdown--document-preview-handler-test ()
+  "Test `agent-shell-markdown--document-preview-handler' picks a handler.
+
+The first handler whose command is installed and which takes the file,
+by extension or `:supports', wins.  `:supports' never sees remote files."
+  (let* ((asked nil)
+         (missing (list (cons :command "missing")
+                        (cons :extensions '("pdf"))))
+         (querying (list (cons :command "present")
+                         (cons :supports (lambda (file)
+                                           (push file asked)
+                                           (string-suffix-p ".key" file)))))
+         (pdf-only (list (cons :command "present")
+                         (cons :extensions '("pdf"))))
+         (agent-shell-markdown-document-preview-handlers
+          (list missing querying pdf-only)))
+    (cl-letf (((symbol-function 'executable-find)
+               (lambda (command &rest _) (equal command "present"))))
+      ;; The missing command's handler is skipped; `querying' is asked
+      ;; first but declines, so `pdf-only' takes it, case-insensitively.
+      (should (eq (agent-shell-markdown--document-preview-handler "/tmp/a.PDF")
+                  pdf-only))
+      (should (equal asked '("/tmp/a.PDF")))
+      (should (eq (agent-shell-markdown--document-preview-handler "/tmp/talk.key")
+                  querying))
+      (should-not (agent-shell-markdown--document-preview-handler "/tmp/notes.el"))
+      ;; Remote files are only matched by extension.
+      (setq asked nil)
+      (should-not (agent-shell-markdown--document-preview-handler
+                   "/ssh:host:/tmp/talk.key"))
+      (should (eq (agent-shell-markdown--document-preview-handler
+                   "/ssh:host:/tmp/a.pdf")
+                  pdf-only))
+      (should-not asked))
+    (let ((agent-shell-markdown-document-preview-handlers nil))
+      (should-not (agent-shell-markdown--document-preview-handler "/tmp/a.pdf")))))
+
+(ert-deftest agent-shell-markdown--document-preview-path-test ()
+  "Test `agent-shell-markdown--document-preview-path'.
+
+A document's first page is rendered into the cache once per
+modification time, a failed rendering is neither kept nor retried, and
+without a cache there is no preview."
+  (let* ((cache (make-temp-file "agent-shell-document-cache" t))
+         (pdf (make-temp-file "agent-shell-test" nil ".pdf"))
+         (agent-shell-markdown--document-preview-failures (make-hash-table :test 'equal))
+         (renders 0)
+         (succeeding (list (cons :save (lambda (_file png)
+                                         (setq renders (1+ renders))
+                                         (with-temp-file png (insert "png"))
+                                         t))))
+         (failing (list (cons :save (lambda (_file png)
+                                      (setq renders (1+ renders))
+                                      (with-temp-file png (insert "partial"))
+                                      nil)))))
+    (unwind-protect
+        (progn
+          (let ((first (agent-shell-markdown--document-preview-path
+                        :file pdf :handler succeeding :image-cache-directory cache)))
+            (should (string-prefix-p (file-name-as-directory cache) first))
+            (should (string-suffix-p ".png" first))
+            (should (file-exists-p first))
+            ;; Rendering again reuses the PNG.
+            (should (equal (agent-shell-markdown--document-preview-path
+                            :file pdf :handler succeeding :image-cache-directory cache)
+                           first))
+            (should (= renders 1))
+            ;; An edited document is rendered afresh.
+            (set-file-times pdf (time-add (current-time) 60))
+            (should-not (equal (agent-shell-markdown--document-preview-path
+                                :file pdf :handler succeeding :image-cache-directory cache)
+                               first))
+            (should (= renders 2)))
+          ;; No cache: no preview.
+          (should-not (agent-shell-markdown--document-preview-path
+                       :file pdf :handler succeeding :image-cache-directory nil))
+          (should (= renders 2))
+          ;; A failed rendering leaves no partial PNG, and isn't retried.
+          (set-file-times pdf (time-add (current-time) 120))
+          (should-not (agent-shell-markdown--document-preview-path
+                       :file pdf :handler failing :image-cache-directory cache))
+          (should-not (agent-shell-markdown--document-preview-path
+                       :file pdf :handler failing :image-cache-directory cache))
+          (should (= renders 3))
+          (should (= (length (directory-files cache nil "\\.png\\'")) 2)))
+      (delete-file pdf)
+      (delete-directory cache t))))
+
+(ert-deftest agent-shell-markdown-document-renders-first-page-test ()
+  "Test documents show their first page and open the document itself.
+
+Covers both `![alt](url)' markup and bare path lines, sized by
+`agent-shell-markdown-document-max-size' rather than
+`agent-shell-markdown-image-max-width'.  RET opens a PDF in Emacs and
+any other document with the operating system."
+  (let ((cache (make-temp-file "agent-shell-document-cache" t))
+        (pdf (make-temp-file "agent-shell-test" nil ".pdf"))
+        (key (make-temp-file "agent-shell-test" nil ".key"))
+        (agent-shell-markdown--document-preview-failures (make-hash-table :test 'equal))
+        (agent-shell-markdown-document-preview-handlers
+         (agent-shell-markdown-tests--fake-document-handlers))
+        (agent-shell-markdown-image-max-width 400)
+        (agent-shell-markdown-document-max-size 100)
+        (opened nil)
+        (echoed nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'executable-find) (lambda (&rest _) t))
+                  ((symbol-function 'display-graphic-p) (lambda (&optional _d) t))
+                  ((symbol-function 'create-image)
+                   (lambda (file &optional _type _data-p &rest props)
+                     (append (list 'image :type 'png :file file) props)))
+                  ((symbol-function 'image-flush) (lambda (&rest _) nil))
+                  ((symbol-function 'agent-shell-markdown-visit-file)
+                   (cl-function (lambda (&key file &allow-other-keys)
+                                  (setq opened (cons 'in-emacs file)))))
+                  ((symbol-function 'agent-shell-markdown--open-externally)
+                   (lambda (file) (setq opened (cons 'external file))))
+                  ((symbol-function 'message)
+                   (lambda (format-string &rest args)
+                     (setq echoed (apply #'format format-string args)))))
+          (pcase-dolist (`(,file ,how)
+                         `((,pdf in-emacs)
+                           (,key external)))
+            (dolist (markdown (list (format "![doc](%s)\n" file)
+                                    (format "%s\n" file)))
+              (setq opened nil echoed nil)
+              (with-temp-buffer
+                (insert markdown)
+                (agent-shell-markdown-replace-markup
+                 :force t :image-cache-directory cache)
+                (let ((image (get-text-property (point-min) 'display)))
+                  (should (eq (car-safe image) 'image))
+                  (should (string-prefix-p (file-name-as-directory cache)
+                                           (plist-get (cdr image) :file)))
+                  (should (= 100 (plist-get (cdr image) :max-width)))
+                  ;; Bounded by a square, whatever the page's shape.
+                  (should (= 100 (plist-get (cdr image) :max-height))))
+                (should (eq 'document (get-text-property
+                                       (point-min)
+                                       'agent-shell-markdown-image-width-ratio)))
+                (should (equal (concat "Open: " (abbreviate-file-name file))
+                               (get-text-property (point-min) 'help-echo)))
+                (funcall (seq-first (get-text-property (point-min)
+                                                       'cursor-sensor-functions))
+                         nil nil 'entered)
+                (should (equal (concat "Press RET to open: " (abbreviate-file-name file))
+                               echoed))
+                (funcall (lookup-key (get-text-property (point-min) 'keymap)
+                                     (kbd "RET")))
+                (should (equal opened (cons how file)))))))
+      (delete-file pdf)
+      (delete-file key)
+      (delete-directory cache t))))
+
+(ert-deftest agent-shell-markdown-document-path-without-handler-links-test ()
+  "Test a bare path line no handler takes becomes a link to the file.
+Its text stays as it stands, only a missing file staying plain text."
+  (let ((cache (make-temp-file "agent-shell-document-cache" t))
+        (file (make-temp-file "agent-shell-test" nil ".el"))
+        (agent-shell-markdown-document-preview-handlers
+         (agent-shell-markdown-tests--fake-document-handlers)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'executable-find) (lambda (&rest _) t))
+                  ((symbol-function 'display-graphic-p) (lambda (&optional _d) t)))
+          (with-temp-buffer
+            (insert file "\n")
+            (agent-shell-markdown-replace-markup
+             :force t :image-cache-directory cache)
+            (should-not (get-text-property (point-min) 'display))
+            (should (equal (concat file "\n")
+                           (buffer-substring-no-properties
+                            (point-min) (point-max))))
+            (should (equal file (get-text-property
+                                 (point-min) 'agent-shell-markdown-url)))
+            (should (equal (concat "Open: " file)
+                           (get-text-property (point-min) 'help-echo))))
+          (with-temp-buffer
+            (insert file ".missing\n")
+            (agent-shell-markdown-replace-markup
+             :force t :image-cache-directory cache)
+            (should-not (get-text-property (point-min)
+                                           'agent-shell-markdown-url))))
+      (delete-file file)
+      (delete-directory cache t))))
+
+(ert-deftest agent-shell-markdown-document-scales-and-resets-width-test ()
+  "Test document previews follow `agent-shell-markdown-document-max-size'.
+
+Re-renders re-read it live, buffer-wide scaling steps it alongside
+`agent-shell-markdown-image-max-width', and a reset goes back to it,
+bounding height as well as width throughout.  A `{width=...}' in the
+markup still wins, bounding the width alone."
+  (let ((cache (make-temp-file "agent-shell-document-cache" t))
+        (pdf (make-temp-file "agent-shell-test" nil ".pdf"))
+        (agent-shell-markdown--document-preview-failures (make-hash-table :test 'equal))
+        (agent-shell-markdown-document-preview-handlers
+         (agent-shell-markdown-tests--fake-document-handlers))
+        (agent-shell-markdown-image-max-width 400)
+        (agent-shell-markdown-document-max-size 100))
+    (unwind-protect
+        (cl-letf (((symbol-function 'executable-find) (lambda (&rest _) t))
+                  ((symbol-function 'display-graphic-p) (lambda (&optional _d) t))
+                  ((symbol-function 'create-image)
+                   (lambda (file &optional _type _data-p &rest props)
+                     (append (list 'image :file file) props)))
+                  ((symbol-function 'image-flush) (lambda (&rest _) nil))
+                  ((symbol-function 'get-buffer-window) (lambda (&rest _) 'window))
+                  ((symbol-function 'window-body-width) (lambda (&rest _) 1000))
+                  ((symbol-function 'message) #'ignore))
+          (with-temp-buffer
+            (insert (format "%s\n\n![sized](%s){width=300}\n" pdf pdf))
+            (agent-shell-markdown-replace-markup
+             :force t :image-cache-directory cache)
+            (let ((width (lambda (position)
+                           (let ((image (get-text-property position 'display)))
+                             ;; A boxed preview's height bound matches its
+                             ;; width's; a markup-sized one has none.
+                             (should (eql (image-property image :max-height)
+                                          (when (agent-shell-markdown--boxed-image-p
+                                                 position)
+                                            (image-property image :max-width))))
+                             (image-property image :max-width))))
+                  (sized (next-single-property-change
+                          (1+ (point-min)) 'display)))
+              (setq sized (next-single-property-change sized 'display))
+              (should (= 100 (funcall width (point-min))))
+              (should (= 100 (image-property (get-text-property (point-min) 'display)
+                                             :max-height)))
+              ;; Markup asking for a width of its own keeps it.
+              (should (= 300 (funcall width sized)))
+              (should-not (agent-shell-markdown--boxed-image-p sized))
+              ;; A changed setting applies on re-render.
+              (let ((agent-shell-markdown-document-max-size 150))
+                (agent-shell-markdown-rerender-images :force t)
+                (should (= 150 (funcall width (point-min)))))
+              (agent-shell-markdown-rerender-images :force t)
+              (should (= 100 (funcall width (point-min))))
+              ;; Scaling the buffer steps the document setting too.
+              (goto-char (point-max))
+              (agent-shell-markdown-image-scale-increase)
+              (should (= 150 (funcall width (point-min))))
+              (should (= 350 (funcall width sized)))
+              ;; Reset goes back to the document setting, not the image one.
+              (goto-char (point-min))
+              (agent-shell-markdown-image-scale-increase)
+              (should (= 200 (funcall width (point-min))))
+              (goto-char (point-max))
+              (agent-shell-markdown-image-scale-reset)
+              (should (= 100 (funcall width (point-min))))
+              (should (= 100 (image-property (get-text-property (point-min) 'display)
+                                             :max-height)))
+              (should (= 300 (funcall width sized)))
+              (should (eq 'document (get-text-property
+                                     (point-min)
+                                     'agent-shell-markdown-image-width-ratio))))))
+      (delete-file pdf)
+      (delete-directory cache t))))
+
+(ert-deftest agent-shell-markdown-document-preview-handlers-render-first-page-test ()
+  "Test each installed default handler taking PDFs renders page 1 only.
+
+The PDF's first page is square and its second four times as wide, so
+the PNG's shape tells which page it shows."
+  (skip-unless (executable-find "gs"))
+  (let* ((directory (make-temp-file "agent-shell-document" t))
+         (pdf (expand-file-name "pages.pdf" directory))
+         (tried 0))
+    (unwind-protect
+        (progn
+          (should (zerop (call-process
+                          "gs" nil nil nil
+                          "-q" "-dSAFER" "-dBATCH" "-dNOPAUSE"
+                          "-sDEVICE=pdfwrite"
+                          (concat "-sOutputFile=" pdf)
+                          "-c" (concat "<< /PageSize [72 72] >> setpagedevice showpage "
+                                       "<< /PageSize [288 72] >> setpagedevice showpage"))))
+          (dolist (handler agent-shell-markdown-document-preview-handlers)
+            (when (and (executable-find (map-elt handler :command))
+                       (or (member "pdf" (map-elt handler :extensions))
+                           (funcall (map-elt handler :supports) pdf)))
+              (let ((png (expand-file-name
+                          (format "%s.png" (map-elt handler :command))
+                          directory)))
+                (setq tried (1+ tried))
+                (should (funcall (map-elt handler :save) pdf png))
+                (let ((size (agent-shell-markdown-tests--png-size png)))
+                  (should (equal (list (map-elt handler :command) (car size))
+                                 (list (map-elt handler :command) (cdr size))))))))
+          ;; Ghostscript at least, which made the PDF.
+          (should (> tried 0)))
+      (delete-directory directory t))))
+
+(ert-deftest agent-shell-markdown--run-document-command-test ()
+  "Test `agent-shell-markdown--run-document-command' reports how COMMAND ran.
+
+Success collects output, while a failing exit or one outliving the
+timeout returns nil, the latter killing the process."
+  (skip-unless (and (executable-find "echo")
+                    (executable-find "false")
+                    (executable-find "sleep")))
+  (with-temp-buffer
+    (should (agent-shell-markdown--run-document-command
+             '("echo" "hello") (current-buffer)))
+    (should (equal "hello\n" (buffer-string))))
+  (should-not (agent-shell-markdown--run-document-command '("false")))
+  (let ((agent-shell-markdown--document-preview-timeout 0.2)
+        (started (float-time)))
+    (should-not (agent-shell-markdown--run-document-command '("sleep" "5")))
+    (should (< (- (float-time) started) 3))
+    (should-not (seq-find (lambda (process)
+                            (and (equal (process-name process)
+                                        "agent-shell-document-preview")
+                                 (process-live-p process)))
+                          (process-list)))))
+
+(ert-deftest agent-shell-markdown--macos-composite-content-p-test ()
+  "Test `agent-shell-markdown--macos-composite-content-p' tells documents apart.
+Spotlight types files by extension, so empty ones do."
+  (skip-unless (executable-find "mdls"))
+  (let ((pdf (make-temp-file "agent-shell-test" nil ".pdf"))
+        (source (make-temp-file "agent-shell-test" nil ".el")))
+    (unwind-protect
+        (progn
+          (should (agent-shell-markdown--macos-composite-content-p pdf))
+          (should-not (agent-shell-markdown--macos-composite-content-p source)))
+      (delete-file pdf)
+      (delete-file source))))
+
+(ert-deftest agent-shell-markdown-remote-image-renders-local-copy-test ()
+  "Test remote images display their local copy yet open the remote file.
+
+Covers both `![alt](path)' markup and bare image-path lines, and that
+the cache directory reaches `agent-shell-markdown--local-image-path'."
+  (dolist (markdown '("![remote](/ssh:host:/tmp/a.png)\n"
+                      "/ssh:host:/tmp/a.png\n"))
+    (let ((loaded nil)
+          (visited nil)
+          (cache-directories nil))
+      (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _d) t))
+                ((symbol-function 'image-supported-file-p) (lambda (_f) t))
+                ((symbol-function 'agent-shell-markdown--resolve-image-url)
+                 (lambda (url &rest _) url))
+                ((symbol-function 'agent-shell-markdown--local-image-path)
+                 (cl-function
+                  (lambda (&key image-cache-directory &allow-other-keys)
+                    (push image-cache-directory cache-directories)
+                    "/cache/copy.png")))
+                ((symbol-function 'create-image)
+                 (lambda (file &rest _)
+                   (setq loaded file)
+                   '(image :type png :fake t)))
+                ((symbol-function 'image-flush) (lambda (&rest _) nil))
+                ((symbol-function 'agent-shell-markdown-visit-file)
+                 (cl-function (lambda (&key file &allow-other-keys)
+                                (setq visited file)))))
+        (with-temp-buffer
+          (insert markdown)
+          (agent-shell-markdown-replace-markup :render-images t
+                                               :image-cache-directory "/cache")
+          (should (equal loaded "/cache/copy.png"))
+          (should (equal cache-directories '("/cache")))
+          (let ((pos (text-property-not-all (point-min) (point-max) 'display nil)))
+            (should pos)
+            (funcall (lookup-key (get-text-property pos 'keymap) (kbd "RET"))))
+          (should (equal visited "/ssh:host:/tmp/a.png")))))))
+
 (ert-deftest agent-shell-markdown--resolve-image-url-bare-relative-test ()
   "Test `agent-shell-markdown--resolve-image-url' gates bare relative paths.
 
@@ -4982,6 +5737,34 @@ common than an image meant to render."
             (should-not (agent-shell-markdown--resolve-image-url
                          "data:image/png;base64,AAAA" :allow-bare-relative t))))
       (delete-directory directory t))))
+
+(ert-deftest agent-shell-markdown--resolve-image-url-tramp-test ()
+  "Test `agent-shell-markdown--resolve-image-url' never opens a connection.
+
+A path on a host with no open connection stays nil without being
+looked up, since a lookup would connect.  An open connection resolves
+the path, and a lookup that signals (the connection dropped) gives nil."
+  (let ((connected nil)
+        (looked-up nil)
+        (exists t))
+    (cl-letf (((symbol-function 'file-remote-p)
+               (lambda (file &optional _identification connected-only)
+                 (and (string-prefix-p "/ssh:" file)
+                      (or (not connected-only) connected)
+                      "/ssh:host:")))
+              ((symbol-function 'file-exists-p)
+               (lambda (_file)
+                 (setq looked-up t)
+                 (if (eq exists 'signal)
+                     (signal 'remote-file-error '("Tramp failed to connect"))
+                   exists))))
+      (should-not (agent-shell-markdown--resolve-image-url "/ssh:host:/tmp/a.png"))
+      (should-not looked-up)
+      (setq connected t)
+      (should (equal (agent-shell-markdown--resolve-image-url "/ssh:host:/tmp/a.png")
+                     "/ssh:host:/tmp/a.png"))
+      (setq exists 'signal)
+      (should-not (agent-shell-markdown--resolve-image-url "/ssh:host:/tmp/a.png")))))
 
 (ert-deftest agent-shell-markdown--resolve-image-url-remote-test ()
   "Test that `agent-shell-markdown--resolve-image-url' fetches http(s) urls.
@@ -5176,6 +5959,53 @@ Text/navigable files open in Emacs; binary files open externally."
       (delete-file text)
       (delete-file binary)
       (delete-directory dir))))
+
+(ert-deftest agent-shell-markdown--open-local-link-image-test ()
+  "Test `agent-shell-markdown--open-local-link' opens images in Emacs.
+Only when Emacs can display them, otherwise they open externally."
+  (let ((image (make-temp-file "agent-shell-ol-image" nil ".png"))
+        (action nil))
+    (unwind-protect
+        (progn
+          (let ((coding-system-for-write 'binary))
+            (with-temp-file image (insert "\x89PNG\r\n\x1a\n\0\0")))
+          (cl-letf (((symbol-function 'agent-shell-markdown--open-externally)
+                     (lambda (f) (setq action (cons 'external f))))
+                    ((symbol-function 'image-supported-file-p)
+                     (lambda (f) (when (string-suffix-p ".png" f) 'png)))
+                    (agent-shell-markdown-open-file-function
+                     (lambda (path) (setq action (cons 'in-emacs path)) nil)))
+            (cl-letf (((symbol-function 'display-images-p) (lambda (&rest _) t)))
+              (should (agent-shell-markdown--open-local-link (concat "file://" image))))
+            (should (equal action (cons 'in-emacs image)))
+            (setq action nil)
+            (cl-letf (((symbol-function 'display-images-p) #'ignore))
+              (should (agent-shell-markdown--open-local-link (concat "file://" image))))
+            (should (equal action (cons 'external image)))))
+      (delete-file image))))
+
+(ert-deftest agent-shell-markdown--open-local-link-pdf-test ()
+  "Test `agent-shell-markdown--open-local-link' opens PDFs in Emacs.
+As a PDF's first-page preview does, and only where Emacs can display
+images, otherwise PDFs open externally like other binary files."
+  (let ((pdf (make-temp-file "agent-shell-ol-pdf" nil ".pdf"))
+        (action nil))
+    (unwind-protect
+        (progn
+          (let ((coding-system-for-write 'binary))
+            (with-temp-file pdf (insert "%PDF-1.4\n\0\0")))
+          (cl-letf (((symbol-function 'agent-shell-markdown--open-externally)
+                     (lambda (f) (setq action (cons 'external f))))
+                    (agent-shell-markdown-open-file-function
+                     (lambda (path) (setq action (cons 'in-emacs path)) nil)))
+            (cl-letf (((symbol-function 'display-images-p) (lambda (&rest _) t)))
+              (should (agent-shell-markdown--open-local-link (concat "file://" pdf))))
+            (should (equal action (cons 'in-emacs pdf)))
+            (setq action nil)
+            (cl-letf (((symbol-function 'display-images-p) #'ignore))
+              (should (agent-shell-markdown--open-local-link (concat "file://" pdf))))
+            (should (equal action (cons 'external pdf)))))
+      (delete-file pdf))))
 
 (ert-deftest agent-shell-markdown--parse-local-link-lines-test ()
   "Test `agent-shell-markdown--parse-local-link' reads lines and ranges.
@@ -5616,6 +6446,98 @@ for a fully-selected buffer."
     (should (equal (agent-shell-markdown-link-url-at-point)
                    "https://example.com"))))
 
+;;; Navigating and copying rendered blockquotes.
+
+(ert-deftest agent-shell-markdown-blockquote-at-point-copies-markup ()
+  ;; The quote copies as its markdown, without its own `>' markers.
+  ;; A nested quote keeps its markers, a code block its fences.
+  (with-temp-buffer
+    (insert "Intro
+
+> Use **this**:
+>
+> ```sh
+> ls
+> ```
+>
+> > nested
+
+After
+")
+    (agent-shell-markdown-replace-markup :force t)
+    (goto-char (point-min))
+    (dolist (text '("Use" "ls" "nested"))
+      (search-forward text)
+      (should (equal (agent-shell-markdown-blockquote-at-point (1- (point)))
+                     "Use **this**:
+
+```sh
+ls
+```
+
+> nested")))
+    (search-forward "After")
+    (should-not (agent-shell-markdown-blockquote-at-point (1- (point))))))
+
+(ert-deftest agent-shell-markdown-blockquote-binds-ret-to-copy ()
+  ;; RET anywhere in the quote copies it, except where something in it
+  ;; binds keys of its own: a link opens, a code block's label copies
+  ;; the code.
+  (with-temp-buffer
+    (insert "> see [docs](https://docs.com/x)
+> ```sh
+> ls
+> ```
+")
+    (agent-shell-markdown-replace-markup :force t)
+    (goto-char (point-min))
+    (should (eq (get-text-property (point) 'keymap)
+                agent-shell-markdown--blockquote-map))
+    (search-forward "docs")
+    (should-not (eq (get-text-property (1- (point)) 'keymap)
+                    agent-shell-markdown--blockquote-map))
+    (search-forward "⧉")
+    (should-not (eq (get-text-property (1- (point)) 'keymap)
+                    agent-shell-markdown--blockquote-map))
+    (search-forward "ls")
+    (should (eq (get-text-property (1- (point)) 'keymap)
+                agent-shell-markdown--blockquote-map))))
+
+(ert-deftest agent-shell-markdown-blockquote-ends-at-its-last-line ()
+  ;; A gap framing a code block after the quote is not part of it.
+  (with-temp-buffer
+    (insert "> quote
+```sh
+ls
+```
+")
+    (agent-shell-markdown-replace-markup :force t)
+    (should (equal (agent-shell-markdown--blockquote-range (point-min))
+                   `((:start . ,(point-min))
+                     (:end . ,(+ (point-min) (length "> quote\n"))))))))
+
+(ert-deftest agent-shell-markdown-next-visible-blockquote ()
+  ;; Navigation lands past the bars, on the quote's text, then moves on
+  ;; to the next quote.
+  (with-temp-buffer
+    (insert "Intro
+
+>> first
+
+middle
+
+> second
+")
+    (agent-shell-markdown-replace-markup :force t)
+    (goto-char (point-min))
+    (goto-char (agent-shell-markdown--next-visible-blockquote))
+    (should (looking-at-p "first"))
+    (goto-char (agent-shell-markdown--next-visible-blockquote))
+    (should (looking-at-p "second"))
+    (should-not (agent-shell-markdown--next-visible-blockquote))
+    (goto-char (agent-shell-markdown--previous-visible-blockquote))
+    (should (looking-at-p "first"))))
+
 ;;; Exposing rendered code block bodies at point.
 
 (ert-deftest agent-shell-markdown-source-block-at-point ()
@@ -5627,10 +6549,17 @@ for a fully-selected buffer."
     ;; Point on the body returns the code without fences or label.
     (should (equal (agent-shell-markdown-source-block-at-point (1- (point)))
                    "def foo():\n    return 1"))
-    ;; The language label above the body is not the body.
+    ;; The label and the padding lines around it resolve to the same body.
     (goto-char (point-min))
     (search-forward "⧉")
-    (should-not (agent-shell-markdown-source-block-at-point (1- (point))))))
+    (should (equal (agent-shell-markdown-source-block-at-point (1- (point)))
+                   "def foo():\n    return 1"))
+    (should (equal (agent-shell-markdown-source-block-at-point (1+ (point)))
+                   "def foo():\n    return 1"))
+    (should (equal (agent-shell-markdown-source-block-at-point (point-min))
+                   "def foo():\n    return 1"))
+    ;; Past the panel there is no block.
+    (should-not (agent-shell-markdown-source-block-at-point (point-max)))))
 
 (defun agent-shell-markdown-tests--first-file-reference (text)
   "Return the first bare `path:line' reference found in TEXT, or nil.

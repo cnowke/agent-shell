@@ -53,6 +53,7 @@
 (declare-function agent-shell--context "agent-shell")
 (declare-function agent-shell--shell-buffer "agent-shell")
 (declare-function agent-shell--state "agent-shell")
+(declare-function agent-shell--user-error-if-failed "agent-shell")
 (declare-function agent-shell--prompt-queue-echo "agent-shell-prompt-queue")
 (declare-function agent-shell--filter-buffer-substring "agent-shell")
 (declare-function agent-shell-buffers "agent-shell")
@@ -86,6 +87,7 @@
 (declare-function agent-shell--render-markdown "agent-shell")
 (declare-function agent-shell-completion--setup "agent-shell-completion")
 (declare-function agent-shell-yank-dwim "agent-shell")
+(declare-function agent-shell-copy-dwim "agent-shell")
 
 (defvar-local agent-shell-viewport--clean-up t)
 
@@ -99,6 +101,9 @@
 (defvar-local agent-shell-viewport--shell-buffer nil
   "Shell buffer associated with this viewport.")
 (put 'agent-shell-viewport--shell-buffer 'permanent-local t)
+
+(defvar agent-shell-viewport--renaming-from-shell nil
+  "Viewport being renamed to follow its shell, or nil.")
 
 (defvar-local agent-shell-viewport--compose-snapshot nil
   "Alist with :content and :location from compose buffer before viewing history.")
@@ -235,6 +240,7 @@ queued right away, regardless of `agent-shell-viewport-dismiss-on-send'."
   (interactive "P")
   (unless (derived-mode-p 'agent-shell-viewport-edit-mode)
     (user-error "Not in a shell viewport buffer"))
+  (agent-shell--user-error-if-failed (agent-shell-viewport--shell-buffer))
   (when (and (not (eq agent-shell-session-strategy 'new-deferred))
              (not (with-current-buffer (agent-shell-viewport--shell-buffer)
                     (map-nested-elt agent-shell--state '(:session :id)))))
@@ -667,10 +673,10 @@ Optionally set its PROMPT and RESPONSE."
   "Go to next item.
 
 Could be a prompt, an expandable item, a displayed image, a rendered
-link, a source block, or a rendered markdown table.  A table is entered
-at its first cell, then walked one cell (and one link inside a cell) at
-a time, moving on to the item after it once past its last one.  If at
-point-max, attempt to switch to next interaction.
+link, a source block, a blockquote, or a rendered markdown table.  A
+table is entered at its first cell, then walked one cell (and one link
+inside a cell) at a time, moving on to the item after it once past its
+last one.  If at point-max, attempt to switch to next interaction.
 
 With prefix LEAVE-TABLE, carry on from the end of the table point is
 in, landing on the item after it rather than on its next cell."
@@ -698,6 +704,8 @@ in, landing on the item after it rather than on its next cell."
                      (agent-shell-markdown--next-visible-link)))
          (source-block-pos (save-mark-and-excursion
                              (agent-shell-markdown--next-visible-source-block)))
+         (blockquote-pos (save-mark-and-excursion
+                          (agent-shell-markdown--next-visible-blockquote)))
          (table-pos (save-mark-and-excursion
                       (agent-shell-markdown--search-visible
                        :property 'agent-shell-markdown-table-cell-start)))
@@ -715,6 +723,7 @@ in, landing on the item after it rather than on its next cell."
                                                           image-pos
                                                           link-pos
                                                           source-block-pos
+                                                          blockquote-pos
                                                           table-pos)))))
          (next-pos (if candidates
                        (seq-min candidates)
@@ -736,10 +745,10 @@ in, landing on the item after it rather than on its next cell."
   "Go to previous item.
 
 Could be a prompt, an expandable item, a displayed image, a rendered
-link, a source block, or a rendered markdown table.  A table above is
-entered at its first cell, so navigating again from there leaves it for
-the item above it.  If at the first item, attempt to switch to previous
-interaction.
+link, a source block, a blockquote, or a rendered markdown table.  A
+table above is entered at its first cell, so navigating again from
+there leaves it for the item above it.  If at the first item, attempt
+to switch to previous interaction.
 
 With prefix LEAVE-TABLE, carry on from the start of the table point is
 in, as `agent-shell-viewport-next-item' does from its end."
@@ -768,6 +777,8 @@ in, as `agent-shell-viewport-next-item' does from its end."
          (source-block-pos
           (save-mark-and-excursion
             (agent-shell-markdown--previous-visible-source-block)))
+         (blockquote-pos (save-mark-and-excursion
+                          (agent-shell-markdown--previous-visible-blockquote)))
          (table-pos (save-mark-and-excursion
                       (agent-shell-markdown--search-visible
                        :property 'agent-shell-markdown-table-cell-start
@@ -786,6 +797,7 @@ in, as `agent-shell-viewport-next-item' does from its end."
                                                           image-pos
                                                           link-pos
                                                           source-block-pos
+                                                          blockquote-pos
                                                           table-pos)))))
          (next-pos (when candidates
                      (seq-max candidates))))
@@ -836,16 +848,54 @@ viewport is reused even when its name no longer has a viewport suffix."
             (agent-shell-viewport-edit-mode))
           viewport-buffer))))))
 
-(defun agent-shell-viewport--sync-buffer-name ()
-  "Update the viewport name after its shell buffer is renamed."
-  (when-let* ((state agent-shell--state)
-              ((not (equal (buffer-name) (map-elt state :last-buffer-name)))))
-    (map-put! state :last-buffer-name (buffer-name))
-    (when-let* ((viewport-buffer (map-elt state :viewport-buffer))
-                ((buffer-live-p viewport-buffer))
-                (name (concat (buffer-name) agent-shell-viewport--suffix)))
+(defun agent-shell-viewport--follow-shell-rename (shell-buffer)
+  "Rename SHELL-BUFFER's viewport to follow the shell.
+
+For example, renaming the shell to \"work\" names its viewport
+\"work [viewport]\", or a unique variant when that name is taken."
+  (when-let* (((buffer-live-p shell-buffer))
+              (viewport-buffer (map-elt (buffer-local-value 'agent-shell--state shell-buffer)
+                                        :viewport-buffer))
+              ((buffer-live-p viewport-buffer))
+              ((eq shell-buffer
+                   (buffer-local-value 'agent-shell-viewport--shell-buffer viewport-buffer)))
+              (name (concat (buffer-name shell-buffer) agent-shell-viewport--suffix))
+              ((not (equal name (buffer-name viewport-buffer)))))
+    (let ((agent-shell-viewport--renaming-from-shell viewport-buffer))
       (with-current-buffer viewport-buffer
         (rename-buffer name t)))))
+
+(defun agent-shell-viewport--make-viewport-rename-handler (viewport-buffer)
+  "Return a `buffer-list-update-hook' function renaming VIEWPORT-BUFFER's shell.
+
+The counterpart of `agent-shell-viewport--follow-shell-rename':
+renaming VIEWPORT-BUFFER renames its shell to match, keeping the pair.
+The viewport suffix is restored if dropped.  Add it to VIEWPORT-BUFFER's
+local hook, which runs with VIEWPORT-BUFFER current (as `rename-buffer'
+does with the renamed buffer).
+
+For example, renaming viewport \"proj [viewport]\" to either \"work\"
+or \"work [viewport]\" renames shell \"proj\" to \"work\" and leaves
+the viewport as \"work [viewport]\"."
+  (let ((viewport-name (buffer-name viewport-buffer)))
+    (lambda ()
+      (when-let* ((new-viewport-name (buffer-name viewport-buffer))
+                  ((not (equal new-viewport-name viewport-name))))
+        (setq viewport-name new-viewport-name)
+        (when-let* (((not (eq viewport-buffer agent-shell-viewport--renaming-from-shell)))
+                    (shell-buffer (agent-shell-viewport--shell-buffer viewport-buffer))
+                    (shell-name (string-remove-suffix agent-shell-viewport--suffix
+                                                       new-viewport-name)))
+          ;; Free the requested shell name before renaming the shell.
+          (unless (string-suffix-p agent-shell-viewport--suffix new-viewport-name)
+            (let ((agent-shell-viewport--renaming-from-shell viewport-buffer))
+              (rename-buffer (concat new-viewport-name agent-shell-viewport--suffix) t))
+            (setq viewport-name (buffer-name viewport-buffer)))
+          (if (equal shell-name (buffer-name shell-buffer))
+              (agent-shell-viewport--follow-shell-rename shell-buffer)
+            (with-current-buffer shell-buffer
+              (rename-buffer shell-name t)))
+          (setq viewport-name (buffer-name viewport-buffer)))))))
 
 (cl-defun agent-shell-viewport--setup-reply (&key quoted-text)
   "Set up the buffer to compose a reply.
@@ -1386,6 +1436,7 @@ VIEWPORT-BUFFER is the viewport buffer to check."
     (define-key map (kbd "-") #'agent-shell-markdown-image-scale-decrease)
     (define-key map (kbd "0") #'agent-shell-markdown-image-scale-reset)
     (define-key map (kbd "q") #'bury-buffer)
+    (define-key map [remap kill-ring-save] #'agent-shell-copy-dwim)
     (define-key map (kbd "C-<tab>") #'agent-shell-viewport-cycle-session-mode)
     (define-key map (kbd "v") #'agent-shell-viewport-set-session-model)
     (define-key map (kbd "m") #'agent-shell-viewport-reply-more)
@@ -1490,7 +1541,9 @@ VIEWPORT-BUFFER is the viewport buffer to check."
                          (:description . "Narrow images"))
                         ((:function . agent-shell-markdown-image-scale-reset)
                          (:description . "Reset image size")))))
-              )))])
+              )))]
+  (interactive nil agent-shell-viewport-view-mode)
+  (transient-setup 'agent-shell-viewport--help-menu))
 
 (defun agent-shell-viewport-help-menu ()
   "Show viewport and display the transient help menu (bound to ? in view mode)."
@@ -1539,7 +1592,9 @@ VIEWPORT-BUFFER is the viewport buffer to check."
                          (:description . "Cycle mode"))
                         ((:function . agent-shell-other-buffer)
                          (:description . "Switch to shell")
-                         (:transient . nil))))))))])
+                         (:transient . nil))))))))]
+  (interactive nil agent-shell-viewport-edit-mode)
+  (transient-setup 'agent-shell-viewport--compose-help-menu))
 
 (defun agent-shell-viewport-compose-help-menu ()
   "Show the transient help menu for compose (edit) mode."
@@ -1703,6 +1758,7 @@ For example, offer to kill associated shell session."
   "Major mode for composing agent shell prompts.
 
 \\{agent-shell-viewport-edit-mode-map}"
+  :interactive nil
   (cursor-intangible-mode +1)
   (setq buffer-read-only nil)
   ;; Indent composed text to match the response body's base `line-prefix'
@@ -1722,16 +1778,21 @@ For example, offer to kill associated shell session."
   ;; A major-mode change keeps `buffer-undo-list', so without this undo
   ;; in compose brings back the pages view mode erased and inserted.
   (setq buffer-undo-list nil)
+  (add-hook 'buffer-list-update-hook
+            (agent-shell-viewport--make-viewport-rename-handler (current-buffer)) nil t)
   (add-hook 'kill-buffer-hook #'agent-shell-viewport--clean-up nil t))
 
 (define-derived-mode agent-shell-viewport-view-mode text-mode "Agent Shell Viewport (View)"
   "Major mode for viewing agent shell prompts (read-only).
 
 \\{agent-shell-viewport-view-mode-map}"
+  :interactive nil
   (cursor-intangible-mode +1)
   (agent-shell-ui-mode +1)
   (add-hook 'agent-shell-ui-post-expand-fragment-at-point-hook
             #'agent-shell--render-markdown nil t)
+  (add-hook 'post-command-hook
+            #'agent-shell-markdown--handle-point-in-table nil t)
   (agent-shell--enable-dnd)
   (yank-media-handler "image/.*" #'agent-shell--yank-media-image)
   (agent-shell-viewport--update-header)
@@ -1740,6 +1801,8 @@ For example, offer to kill associated shell session."
   (setq-local end-of-defun-function #'agent-shell--end-of-block)
   (add-hook 'xref-backend-functions #'agent-shell-markdown-xref-backend nil t)
   (setq buffer-read-only t)
+  (add-hook 'buffer-list-update-hook
+            (agent-shell-viewport--make-viewport-rename-handler (current-buffer)) nil t)
   (add-hook 'kill-buffer-hook #'agent-shell-viewport--clean-up nil t))
 
 (provide 'agent-shell-viewport)

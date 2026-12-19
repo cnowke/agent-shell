@@ -95,6 +95,18 @@ The first element is the command name, and the rest are command parameters."
   :type '(repeat string)
   :group 'agent-shell)
 
+(defcustom agent-shell-openai-codex-acp-update-command
+  '("npm" "install" "-g" "@agentclientprotocol/codex-acp@latest")
+  "Command and parameters to update the OpenAI Codex client.
+
+Run by `agent-shell-update-agent'.  The first element is the command
+name, and the rest are command parameters.  To run a script instead,
+use a shell, for example:
+
+  (\"zsh\" \"-c\" \"~/bin/update-codex\")"
+  :type '(repeat string)
+  :group 'agent-shell)
+
 (defcustom agent-shell-openai-codex-environment
   nil
   "Environment variables for the OpenAI Codex client.
@@ -102,13 +114,20 @@ The first element is the command name, and the rest are command parameters."
 This should be a list of environment variables to be used when
 starting the Codex client process.
 
+A value given as a function is resolved each time the agent starts,
+rather than when this variable is set.  See
+`agent-shell-make-environment-variables'.
+
 Example usage to set custom environment variables:
 
   (setq agent-shell-openai-codex-environment
         (`agent-shell-make-environment-variables'
          \"MY_VAR\" \"some-value\"
          \"MY_OTHER_VAR\" \"another-value\"))"
-  :type '(repeat string)
+  :type '(repeat (choice (string :tag "NAME=VALUE")
+                         (cons :tag "Resolved at agent start"
+                               (string :tag "Name")
+                               (function :tag "Value function"))))
   :group 'agent-shell)
 
 (defcustom agent-shell-openai-default-model-id
@@ -254,7 +273,10 @@ Returns an agent configuration alist using `agent-shell-make-agent-config'."
    :client-maker (lambda (buffer)
                    (agent-shell-openai-make-codex-client :buffer buffer))
    :notification-adapter #'agent-shell-openai--notification-adapter
-   :install-instructions "See https://github.com/agentclientprotocol/codex-acp for installation."))
+   :install-instructions "See https://github.com/agentclientprotocol/codex-acp for installation."
+   :update-command (lambda ()
+                     (or agent-shell-openai-codex-acp-update-command
+                         (user-error "Set `agent-shell-openai-codex-acp-update-command' to update Codex")))))
 
 (defun agent-shell-openai-start-codex ()
   "Start an interactive Codex agent shell."

@@ -39,6 +39,7 @@
 
 ;;; Code:
 
+(require 'agent-shell-list-edit)
 (require 'comint)
 (require 'seq)
 (require 'shell-maker)
@@ -165,6 +166,22 @@ PROMPT-START at the `C', a BODY inserting `more' leaves
          (when ,saved-point
            (goto-char ,saved-point)
            (set-marker ,saved-point nil))))))
+
+(cl-defun agent-shell--position-for-restore (&key position prompt-start)
+  "Return POSITION saved so it survives rendering above PROMPT-START.
+
+Returns a marker when POSITION is at or after PROMPT-START, and POSITION
+itself otherwise.  Rendering above the prompt pushes the prompt and any
+typed input down, which a marker follows.  Re-rendering a block deletes
+and reinserts its text, which collapses a marker inside it to the
+block's start, so positions in output stay numbers.  Release a returned
+marker with `set-marker' once restored.
+
+For example, with PROMPT-START at 100 and 10 characters rendered above
+it, 120 comes back as a marker now at 130, while 40 stays 40."
+  (if (and prompt-start (>= position prompt-start))
+      (copy-marker position t)
+    position))
 
 (defun agent-shell--prompt-face-p (value)
   "Return non-nil when a `font-lock-face' VALUE marks a shell prompt.
@@ -331,6 +348,32 @@ in the transcript above answers nil."
               ((agent-shell--live-input-prompt-p prompt))
               (input-start (marker-position (cdr prompt))))
     (>= (point) input-start)))
+
+(defmacro agent-shell--with-live-input-narrowed (&rest body)
+  "Run BODY with the buffer narrowed to the live prompt's input.
+
+The first input line shares its line with the prompt, so narrowing
+lets line-based editing like `agent-shell-list-edit--at-item' read
+\"Claude> - first\" as the list item \"- first\"."
+  (declare (indent 0) (debug (body)))
+  `(save-restriction
+     (narrow-to-region (marker-position (cdr comint-last-prompt))
+                       (point-max))
+     ,@body))
+
+(defun agent-shell--continue-list-item ()
+  "Continue a list item at the live prompt once a newline is typed.
+
+For `post-self-insert-hook', which `newline' runs, so \\`S-<return>',
+\\`C-j' or any other key inserting a newline continues the list.  Pasted or
+programmatic text is left alone.
+
+For example, typing a newline after \"Claude> - first\" leaves
+\"Claude> - first\\n- \" (see `agent-shell-list-edit-continue-item')."
+  (when (and (eq last-command-event ?\n)
+             (agent-shell--point-in-live-input-p))
+    (agent-shell--with-live-input-narrowed
+      (agent-shell-list-edit-continue-item))))
 
 (defvar-local agent-shell--busy-prompt-overlay nil
   "Overlay drawing the busy frame ahead of the live prompt, or nil.

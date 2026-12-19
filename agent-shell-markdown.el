@@ -41,6 +41,9 @@
 ;;   image       `![alt](url)'            `display' property carries image
 ;;                 (`(<url>)' also OK — angle brackets allow spaces in the url)
 ;;   image path  bare image path on a line  same as `![alt](url)' (no markup)
+;;   document    `![alt](x.pdf)' or a bare  first page shown as an image (see
+;;                 document path on a line  `agent-shell-markdown-document-preview-handlers'),
+;;                                         RET opens the document
 ;;   file ref    `path:12' cited in text  face `agent-shell-markdown-link',
 ;;                                         RET opens the file at that line
 ;;                 (bare or in `code' backticks; `path:12-24',
@@ -181,19 +184,31 @@ a whole table, which is what face-remapping setups such as
   :group 'agent-shell-markdown)
 
 (defface agent-shell-markdown-table-border
-  '((t :inherit (agent-shell-markdown-table font-lock-comment-face)))
+  '((t :inherit (agent-shell-markdown-table shadow)))
   "Face for table borders (pipes and dashes).
 Inherits `agent-shell-markdown-table' first, so a font pinned through
-it wins over one a theme sets on `font-lock-comment-face', which
-supplies the colour.  Otherwise, with `agent-shell-markdown-table'
-remapped to `fixed-pitch', borders would render in the comment font
-while cells render in the fixed-pitch one, and a separator row of
-`─' would overshoot the columns below it."
+it wins over one set on `shadow', which supplies the colour.
+Otherwise, with `agent-shell-markdown-table' remapped to `fixed-pitch',
+borders would render in another font than cells, and a separator row
+of `─' would miss the columns below it.
+
+Takes its colour from `shadow' rather than `font-lock-comment-face', as
+configs often set a font on the latter (`set-face-attribute' with
+:font), which pins an absolute height.  Borders would then not scale
+with `text-scale-adjust' while cells do, leaving separator rows short."
   :group 'agent-shell-markdown)
 
 (defface agent-shell-markdown-table-zebra
   '((t :inherit (lazy-highlight agent-shell-markdown-table)))
   "Face for alternating (zebra) data rows in tables."
+  :group 'agent-shell-markdown)
+
+(defface agent-shell-markdown-table-active-cell
+  '((t :inherit highlight))
+  "Face for the table cell at point.
+Layered over the cell's own faces by an overlay, from pipe to pipe on
+every line of its row.  Colours only: a bolder weight or another font
+would change the cell's width and misalign the table's right edge."
   :group 'agent-shell-markdown)
 
 (defface agent-shell-markdown-source-block
@@ -232,6 +247,53 @@ ratio of the window body width.
 `agent-shell-markdown-image-scale-decrease' step this interactively,
 re-sizing the images already on display.  They step a buffer-local
 value, leaving this setting as configured.")
+
+(defvar agent-shell-markdown-document-max-size 200
+  "Maximum size for inline document previews, such as a PDF's first page.
+
+Bounds both width and height, so a preview fits within a square of this
+size whatever its shape: a portrait page is limited by its height and a
+landscape slide by its width, keeping one from looming over the other.
+Takes the same values as `agent-shell-markdown-image-max-width', a ratio
+being of the window body width, and applies where that would for an
+image: to previews whose markup asks for no width of its own, which
+then bounds the width alone.  Scaling steps it alongside that setting.")
+
+(defvar agent-shell-markdown-document-preview-handlers
+  (list
+   ;; macOS: Spotlight says which files are documents, Quick Look
+   ;; renders them.
+   (list (cons :command "qlmanage")
+         (cons :supports #'agent-shell-markdown--macos-composite-content-p)
+         (cons :save #'agent-shell-markdown--macos-quick-look-preview))
+   (list (cons :command "mutool")
+         (cons :extensions '("pdf"))
+         (cons :save #'agent-shell-markdown--mutool-preview))
+   (list (cons :command "pdftoppm")
+         (cons :extensions '("pdf"))
+         (cons :save #'agent-shell-markdown--pdftoppm-preview))
+   (list (cons :command "gs")
+         (cons :extensions '("pdf"))
+         (cons :save #'agent-shell-markdown--ghostscript-preview)))
+  "Handlers rendering a document's first page as a PNG for inline display.
+
+A path on a line of its own, or the target of `![alt](url)' markup,
+naming a document one of these takes shows that document's first page
+in place, however many pages it has.  Each handler is an alist with the
+following keys:
+
+  :command     The executable name to look up via `executable-find'.
+  :extensions  File extensions (lowercase, without the dot) it takes.
+  :supports    A function taking a local file path, returning non-nil
+               when it takes that file.  Consulted for files its
+               :extensions don't name.
+  :save        A function taking the document's local path and the PNG
+               path to write, returning non-nil once it has written the
+               PNG.
+
+Handlers are tried in order.  The first whose :command is found on the
+system and which takes the file is used.  Set to nil to leave document
+paths as text.")
 
 (defvar agent-shell-markdown-prettify-tables t
   "When non-nil, render markdown tables with aligned columns.")
@@ -501,7 +563,8 @@ block is left as literal text."
            :image-cache-directory image-cache-directory
            :complete (or force complete))
           (agent-shell-markdown--replace-image-file-paths
-           :avoid-ranges avoid-ranges))
+           :avoid-ranges avoid-ranges
+           :image-cache-directory image-cache-directory))
         ;; After the markup passes, so a URL already consumed as a
         ;; `[title](url)' destination or an image's is not seen again.
         (agent-shell-markdown--linkify-urls :avoid-ranges avoid-ranges)
@@ -1010,33 +1073,25 @@ left for `agent-shell-markdown--style-blockquotes' to draw as a bar."
                      markup-start markup-end avoid-ranges)))
         (if avoid
             (goto-char (cdr avoid))
-          (let* ((level (- (match-end 2) (match-beginning 2)))
-                 (text (buffer-substring (match-beginning 3) (match-end 3)))
-                 (source (unless (get-text-property markup-start
-                                                    'agent-shell-markdown-source)
-                           (agent-shell-markdown-reconstruct
-                            markup-start (match-end 3))))
-                 ;; `text' keeps the title's own properties.  Carry the newline
-                 ;; separately so its trailing-whitespace invisibility does not
-                 ;; hide the title.
-                 (terminator (match-string-no-properties 4))
-                 (newline-properties
-                  (unless (string-empty-p terminator)
-                    (agent-shell-markdown--carry-properties (1- markup-end)))))
-            (delete-region markup-start markup-end)
-            (goto-char markup-start)
-            (insert text)
-            (let ((end (point)))
-              (insert terminator)
-              (when newline-properties
-                (add-text-properties end (point) newline-properties))
-              (add-face-text-property
-               markup-start end
-               (intern (format "agent-shell-markdown-header-%d"
-                               (min (max level 1) 6))))
-              (when source
-                (put-text-property markup-start end
-                                   'agent-shell-markdown-source source)))))))))
+          (let ((level (- (match-end 2) (match-beginning 2)))
+                (title-end (copy-marker (match-end 3)))
+                (source (unless (get-text-property markup-start
+                                                   'agent-shell-markdown-source)
+                          (agent-shell-markdown-reconstruct
+                           markup-start (match-end 3)))))
+            ;; Delete just the `#' prefix, leaving the title and its
+            ;; newline in place.  Rewriting the whole line would drag a
+            ;; marker at the next line's start (a fenced block's, say)
+            ;; back onto the title.
+            (delete-region markup-start (match-beginning 3))
+            (add-face-text-property
+             markup-start title-end
+             (intern (format "agent-shell-markdown-header-%d"
+                             (min (max level 1) 6))))
+            (when source
+              (put-text-property markup-start title-end
+                                 'agent-shell-markdown-source source))
+            (set-marker title-end nil)))))))
 
 (cl-defun agent-shell-markdown--style-inline-code (&key avoid-ranges)
   "Strip backticks from complete inline `X` spans and face the body.
@@ -1146,6 +1201,8 @@ POS is not on a link.
 For example, on the `docs' of a rendered \"[docs](https://gnu.org)\"
 this browses to https://gnu.org, and on a rendered \"foo.el:12:5\" it
 visits foo.el at line 12, column 5."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode))
   (interactive)
   (setq pos (or pos (point)))
   (let ((url (or (agent-shell-markdown-link-url-at-point pos)
@@ -1480,7 +1537,8 @@ file on RET or \\`mouse-1'.  Entering the image echoes that key and the
 ones that resize it (see `agent-shell-markdown--image-hint'), since
 a displayed image otherwise gives no sign that it acts.  Remote http
 URLs are downloaded into IMAGE-CACHE-DIRECTORY first (see
-`agent-shell-markdown--fetch-remote-image').
+`agent-shell-markdown--fetch-remote-image'), as are files on a remote
+host such as over TRAMP (see `agent-shell-markdown--local-image-path').
 
 When a remote image can't be shown inline (no IMAGE-CACHE-DIRECTORY,
 the download failed, or a non-graphical display), its markup is
@@ -1551,17 +1609,6 @@ For example, the buffer \"see ![logo](logo.png)\" becomes
                  (attributes (when attribute-match
                                (agent-shell-markdown--parse-image-attributes
                                 (car attribute-match))))
-                 ;; How this image's max-width tracks the window, stored so
-                 ;; `agent-shell-markdown-rerender-images' can re-size it: an
-                 ;; explicit `{width=N%}' fraction (intrinsic to the markup),
-                 ;; or the symbol `default' when it comes from
-                 ;; `agent-shell-markdown-image-max-width' (re-read live on
-                 ;; resize and on `agent-shell-markdown-image-scale-increase',
-                 ;; so a changed setting applies).  Nil for a size the markup
-                 ;; itself fixes in pixels.
-                 (width-ratio (cond ((map-elt attributes :max-width-ratio))
-                                    ((map-elt attributes :max-width) nil)
-                                    (t 'default)))
                  (content-end (if attribute-match (cdr attribute-match) markup-end))
                  ;; Stash the original `![alt](url)' markup so
                  ;; `agent-shell-copy-as-markdown' round-trips the image back to
@@ -1577,26 +1624,60 @@ For example, the buffer \"see ![logo](logo.png)\" becomes
                  (path (agent-shell-markdown--resolve-image-url
                         url
                         :image-cache-directory image-cache-directory
-                        :allow-bare-relative t)))
+                        :allow-bare-relative t))
+                 ;; What `create-image' loads: `path', a cached local copy
+                 ;; when `path' is remote, or a document's first page.  RET
+                 ;; still opens `path'.
+                 (image-path (when path
+                               (agent-shell-markdown--displayable-image-path
+                                :path path
+                                :image-cache-directory image-cache-directory)))
+                 (document (and image-path
+                                (not (image-supported-file-p path))))
+                 ;; How this image's max-width tracks the window, stored so
+                 ;; `agent-shell-markdown-rerender-images' can re-size it: an
+                 ;; explicit `{width=N%}' fraction (intrinsic to the markup),
+                 ;; or the symbol `default' when it comes from
+                 ;; `agent-shell-markdown-image-max-width' (re-read live on
+                 ;; resize and on `agent-shell-markdown-image-scale-increase',
+                 ;; so a changed setting applies), or `document' for a
+                 ;; document preview following
+                 ;; `agent-shell-markdown-document-max-size' instead.  Nil
+                 ;; for a size the markup itself fixes in pixels.
+                 (width-ratio (cond ((map-elt attributes :max-width-ratio))
+                                    ((map-elt attributes :max-width) nil)
+                                    (document 'document)
+                                    (t 'default))))
             (cond
-             ((and path
-                   (image-supported-file-p path)
-                   (display-graphic-p))
-              (let ((image (create-image
-                            path nil nil
-                            :max-width (or (map-elt attributes :max-width)
-                                           (agent-shell-markdown--image-max-width))
-                            :max-height (map-elt attributes :max-height))))
+             (image-path
+              (let* ((max-width (or (map-elt attributes :max-width)
+                                    (agent-shell-markdown--setting-max-width
+                                     width-ratio)))
+                     (image (create-image
+                             image-path nil nil
+                             :max-width max-width
+                             ;; A document following its setting fits a
+                             ;; square (see
+                             ;; `agent-shell-markdown-document-max-size').
+                             :max-height (or (map-elt attributes :max-height)
+                                             (when (eq width-ratio 'document)
+                                               max-width)))))
                 (image-flush image t)
                 (delete-region markup-start content-end)
                 (goto-char markup-start)
                 (insert placeholder)
                 (let* ((end (+ markup-start (length placeholder)))
-                       (open-action (lambda () (interactive)
-                                      (agent-shell-markdown-visit-file :file path)))
+                       (open-action (agent-shell-markdown--preview-open-action path))
                        (image-keymap (agent-shell-markdown--make-ret-binding-map
                                       open-action)))
                   (put-text-property markup-start end 'display image)
+                  ;; So a preview standing alone on its line gets spaced
+                  ;; off its neighbours (see `--pad-previews').
+                  (put-text-property markup-start end 'agent-shell-markdown-preview t)
+                  (when document
+                    ;; So a reset knows which setting it goes back to.
+                    (put-text-property markup-start end
+                                       'agent-shell-markdown-image-document t))
                   (put-text-property markup-start end 'keymap image-keymap)
                   ;; Nothing about a displayed image says it's actionable, so
                   ;; echo what its keys do as the cursor enters.
@@ -1605,10 +1686,12 @@ For example, the buffer \"see ![logo](logo.png)\" becomes
                    (lambda ()
                      (agent-shell-markdown--image-hint
                       :action open-action
-                      :keymap image-keymap)))
+                      :keymap image-keymap
+                      :file path)))
                   ;; The mouse gets the same wording without a key in it.
                   ;; Resizing is left out: it's keys-only.
-                  (put-text-property markup-start end 'help-echo "Open image")
+                  (put-text-property markup-start end 'help-echo
+                                     (concat "Open: " (abbreviate-file-name path)))
                   ;; A hand pointer when over is enough. No need for `mouse-face'.
                   (put-text-property markup-start end 'pointer 'hand)
                   (when source
@@ -1641,26 +1724,35 @@ For example, the buffer \"see ![logo](logo.png)\" becomes
                     (put-text-property markup-start end
                                        'agent-shell-markdown-source source)))))))))))))
 
-(cl-defun agent-shell-markdown--replace-image-file-paths (&key avoid-ranges)
-  "Render bare image-path lines as displayed images.
+(cl-defun agent-shell-markdown--replace-image-file-paths (&key avoid-ranges image-cache-directory)
+  "Render bare path lines as images or document previews, or as links.
 
-A line that is solely a local path or `file://' URI ending in a
-supported image extension is treated like an `![alt](url)' image:
-when the path resolves to an existing image-supported file and a
+A line that is solely a local path or `file://' URI with a file
+extension is treated like an `![alt](url)' image: when the path
+resolves to an existing image-supported file, or a document one of
+`agent-shell-markdown-document-preview-handlers' takes (shown by its
+first page, see `agent-shell-markdown--displayable-image-path'), and a
 graphical display is available, the line text is left in place
 carrying a `display' property with the image and a keymap that
 opens the file, whose key is echoed along with the resizing ones as
 the cursor enters the image (see
-`agent-shell-markdown--image-hint').  Lines inside any of
-AVOID-RANGES are left untouched, as are unresolvable paths.
+`agent-shell-markdown--image-hint').  A path to any other existing
+file becomes a link opening it (see
+`agent-shell-markdown--linkify-url'), a path standing on a line of its
+own being something to open, unlike one passing by in prose.  Lines
+inside any of AVOID-RANGES are left untouched, as are unresolvable
+paths.  A path on
+a remote host, such as over TRAMP, is shown from a copy in
+IMAGE-CACHE-DIRECTORY, and left untouched when that is nil (see
+`agent-shell-markdown--local-image-path').
 
 For example, a buffer line containing just `/abs/path/img.png'
-renders the image in place of that text."
+renders the image in place of that text, and one containing just
+`/abs/path/notes.el' links to that file."
   (let* ((case-fold-search t)
-         (ext-re (regexp-opt image-file-name-extensions))
-         (regex (concat "^[ \t]*\\(\\(?:file://\\|[/~.]\\)[^ \t\n]*\\."
-                        ext-re
-                        "\\)[ \t]*$")))
+         ;; Any extension: whether it names an image or a document is
+         ;; settled once the path resolves.
+         (regex "^[ \t]*\\(\\(?:file://\\|[/~.]\\)[^ \t\n]*\\.[[:alnum:]]+\\)[ \t]*$"))
     (goto-char (point-min))
     (while (re-search-forward regex nil t)
       (let* ((line-start (match-beginning 0))
@@ -1674,14 +1766,22 @@ renders the image in place of that text."
                  (path-end (match-end 1))
                  (raw (buffer-substring-no-properties path-start path-end))
                  (resolved (agent-shell-markdown--resolve-image-url raw)))
-            (when (and resolved
-                       (image-supported-file-p resolved)
-                       (display-graphic-p))
-              (let* ((image (create-image
-                             resolved nil nil
-                             :max-width (agent-shell-markdown--image-max-width)))
-                     (open-action (lambda () (interactive)
-                                    (agent-shell-markdown-visit-file :file resolved)))
+            (if-let* ((resolved)
+                      (image-path (agent-shell-markdown--displayable-image-path
+                                   :path resolved
+                                   :image-cache-directory image-cache-directory)))
+              (let* ((setting (if (image-supported-file-p resolved)
+                                  'default
+                                'document))
+                     (max-width (agent-shell-markdown--setting-max-width setting))
+                     (image (create-image
+                             image-path nil nil
+                             :max-width max-width
+                             ;; A document fits a square (see
+                             ;; `agent-shell-markdown-document-max-size').
+                             :max-height (when (eq setting 'document)
+                                           max-width)))
+                     (open-action (agent-shell-markdown--preview-open-action resolved))
                      (image-keymap (agent-shell-markdown--make-ret-binding-map
                                     open-action)))
                 (image-flush image t)
@@ -1694,25 +1794,38 @@ renders the image in place of that text."
                  (lambda ()
                    (agent-shell-markdown--image-hint
                     :action open-action
-                    :keymap image-keymap)))
+                    :keymap image-keymap
+                    :file resolved)))
                 ;; The mouse gets the same wording without a key in it.
                 ;; Resizing is left out: it's keys-only.
-                (put-text-property path-start path-end 'help-echo "Open image")
+                (put-text-property path-start path-end 'help-echo
+                                   (concat "Open: " (abbreviate-file-name resolved)))
                 ;; A hand pointer when over is enough. No need for `mouse-face'.
                 (put-text-property path-start path-end 'pointer 'hand)
                 ;; A bare-path image is sized by the default
-                ;; `agent-shell-markdown-image-max-width', so mark it
-                ;; `default' for `agent-shell-markdown-rerender-images' to
-                ;; re-read live.
+                ;; `agent-shell-markdown-image-max-width' (or
+                ;; `agent-shell-markdown-document-max-size' for a
+                ;; document), so mark it for
+                ;; `agent-shell-markdown-rerender-images' to re-read live.
                 (put-text-property path-start path-end
                                    'agent-shell-markdown-image-width-ratio
-                                   'default)
+                                   setting)
+                (when (eq setting 'document)
+                  ;; So a reset knows which setting it goes back to.
+                  (put-text-property path-start path-end
+                                     'agent-shell-markdown-image-document t))
                 (put-text-property
                  path-start path-end 'agent-shell-markdown-image-window-width
                  (agent-shell-markdown--displayed-window-width))
                 (add-text-properties path-start path-end
                                      '(agent-shell-markdown-frozen t
-                                                                   rear-nonsticky (agent-shell-markdown-frozen))))))))))))
+                                                                   agent-shell-markdown-preview t
+                                                                   rear-nonsticky (agent-shell-markdown-frozen
+                                                                                   agent-shell-markdown-preview))))
+              ;; Nothing to show in place, but a path standing on a line of
+              ;; its own names a file to open all the same.
+              (when resolved
+                (agent-shell-markdown--linkify-url path-start path-end))))))))))
 
 (cl-defun agent-shell-markdown--style-dividers (&key avoid-ranges)
   "Render `---' / `***' / `___' horizontal-rule lines as styled rules.
@@ -1808,6 +1921,231 @@ For example, 2 returns \"▌ ▌ \" in face `agent-shell-markdown-blockquote'."
   (propertize (apply #'concat (make-list depth "▌ "))
               'face 'agent-shell-markdown-blockquote))
 
+(defvar-keymap agent-shell-markdown--source-block-map
+  :doc "Keymap active over a rendered code block, its label aside."
+  "RET" #'agent-shell-markdown-copy-source-block-at-point)
+
+(defun agent-shell-markdown-copy-source-block-at-point (&optional pos)
+  "Copy the body of the code block at POS (or point) to the kill ring.
+Copies it as `agent-shell-markdown-source-block-at-point' returns it.
+Signals a `user-error' when point is not in a rendered code block."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode))
+  (interactive)
+  (if-let* ((body (agent-shell-markdown-source-block-at-point pos)))
+      (progn
+        (kill-new body)
+        (message "Code block copied"))
+    (user-error "No code block at point")))
+
+(defun agent-shell-markdown--source-block-hint (_window _old-pos sensor-action)
+  "Echo the key copying a code block as the cursor enters one.
+
+A `cursor-sensor-functions' entry, so SENSOR-ACTION is `entered' or
+`left'.  Named rather than a closure so every line of a block carries
+the same function, and moving between them doesn't echo again.
+
+For example, entering a code block echoes \"Press RET to copy block\"."
+  (when-let* (((eq sensor-action 'entered))
+              (hint (agent-shell-markdown--action-hint
+                     :action #'agent-shell-markdown-copy-source-block-at-point
+                     :keymap agent-shell-markdown--source-block-map
+                     :verb "copy block")))
+    (agent-shell-markdown--echo-hint hint)))
+
+(cl-defun agent-shell-markdown--tag-source-block (&key start end)
+  "Make the rendered code block across [START, END) copy its body on RET.
+
+Binds `agent-shell-markdown--source-block-map' and echoes its key on
+entry wherever nothing (the label, say) binds keys of its own, padding
+lines included.  A click only moves point, the label's aside.
+
+For example, tagging a block rendered from \"```elisp\\n(foo)\\n```\"
+leaves its \"elisp ⧉\" label copying on RET or a click, and RET
+anywhere else in the block copying \"(foo)\"."
+  (agent-shell-markdown--put-keys
+   :start start :end end
+   :keymap agent-shell-markdown--source-block-map
+   :hint #'agent-shell-markdown--source-block-hint))
+
+(cl-defun agent-shell-markdown--put-keys (&key start end keymap hint)
+  "Bind KEYMAP and echo HINT across [START, END), where nothing else does.
+
+Skips whatever already binds keys of its own (a link, a code block's
+label), leaving its keys and hint in place.  HINT is a named
+`cursor-sensor-functions' function, so every span carrying it counts as
+one and moving between them doesn't echo again.  Both properties are
+marked rear-nonsticky, so text typed after the span inherits neither.
+
+For example, over the line \"> see docs\\n\", where `docs' renders a
+link, KEYMAP `agent-shell-markdown--blockquote-map' leaves `docs'
+opening its URL on RET and the rest of the line copying the quote."
+  (let ((pos start))
+    (while (< pos end)
+      (let ((next (next-single-property-change pos 'keymap nil end)))
+        (unless (get-text-property pos 'keymap)
+          (add-text-properties pos next
+                               (list 'keymap keymap
+                                     'cursor-sensor-functions (list hint))))
+        (setq pos next))))
+  (dolist (property '(keymap cursor-sensor-functions))
+    (agent-shell-markdown--add-rear-nonsticky start end property)))
+
+(defvar-keymap agent-shell-markdown--blockquote-map
+  :doc "Keymap active over a rendered blockquote."
+  "RET" #'agent-shell-markdown-copy-blockquote-at-point)
+
+(defun agent-shell-markdown--blockquote-hint (_window _old-pos sensor-action)
+  "Echo the key copying a blockquote as the cursor enters one.
+
+A `cursor-sensor-functions' entry, so SENSOR-ACTION is `entered' or
+`left'.  Named rather than a closure so every line of a quote carries
+the same function, and moving between them doesn't echo again.
+
+For example, entering a quote echoes \"Press RET to copy quote\"."
+  (when-let* (((eq sensor-action 'entered))
+              (hint (agent-shell-markdown--action-hint
+                     :action #'agent-shell-markdown-copy-blockquote-at-point
+                     :keymap agent-shell-markdown--blockquote-map
+                     :verb "copy quote")))
+    (agent-shell-markdown--echo-hint hint)))
+
+(cl-defun agent-shell-markdown--tag-blockquote (&key start end)
+  "Mark [START, END) as part of a rendered blockquote.
+
+Tags it `agent-shell-markdown-blockquote-rendered', which item
+navigation and `agent-shell-markdown-blockquote-at-point' read, and
+binds RET to copy the quote wherever nothing inside it (a link, a code
+block's label) already binds keys of its own.
+
+For example, tagging the line \"> see docs\\n\", where `docs' renders
+a link, leaves `docs' opening its URL on RET and the rest of the line
+copying the quote."
+  (put-text-property start end 'agent-shell-markdown-blockquote-rendered t)
+  (agent-shell-markdown--add-rear-nonsticky
+   start end 'agent-shell-markdown-blockquote-rendered)
+  (agent-shell-markdown--put-keys
+   :start start :end end
+   :keymap agent-shell-markdown--blockquote-map
+   :hint #'agent-shell-markdown--blockquote-hint))
+
+(defun agent-shell-markdown--blockquote-range (position)
+  "Return the range of the rendered blockquote holding POSITION, or nil.
+
+A quote spans every line tagged `agent-shell-markdown-blockquote-rendered'
+in a row, including any code block panel and framing gap inside it.
+
+For example, with \"> quote\\nafter\\n\" rendered from position 1, a
+POSITION of 3 returns:
+
+  ((:start . 1)
+   (:end . 9))"
+  (when (and (< position (point-max))
+             (get-text-property position 'agent-shell-markdown-blockquote-rendered))
+    `((:start . ,(previous-single-property-change
+                  (1+ position) 'agent-shell-markdown-blockquote-rendered
+                  nil (point-min)))
+      (:end . ,(next-single-property-change
+                position 'agent-shell-markdown-blockquote-rendered
+                nil (point-max))))))
+
+(cl-defun agent-shell-markdown--blockquote-entry (&key range)
+  "Return the first quoted character in RANGE, or nil when it holds none.
+
+RANGE is a blockquote range, as `agent-shell-markdown--blockquote-range'
+returns.  Skips the `>' markers, whitespace and inserted chrome (a code
+block panel's label), so navigation lands on the quote's text.
+
+For example, in a quote rendered from \"> > hello\", returns the
+position of `h'."
+  (save-excursion
+    (goto-char (map-elt range :start))
+    (while (and (< (point) (map-elt range :end))
+                (or (memq (char-after) '(?\s ?\t ?\n ?>))
+                    (equal (get-text-property (point) 'agent-shell-markdown-source)
+                           "")))
+      (forward-char 1))
+    (when (< (point) (map-elt range :end))
+      (point))))
+
+(cl-defun agent-shell-markdown--search-visible-blockquote (&key backwards)
+  "From point, return the entry of the nearest visible blockquote, or nil.
+
+The entry is the quote's first quoted character (see
+`agent-shell-markdown--blockquote-entry').  Searches forward, or
+backwards when BACKWARDS is non-nil.  The quote point is in counts while
+its entry still lies ahead in that direction: forward from its `>'
+markers, or backwards from past its entry, as point inside a source
+block returns to its label.  Quotes hidden inside collapsed text are
+skipped, as for `agent-shell-markdown--next-visible-image'.
+
+For example, with point on \"Intro\" in:
+
+  Intro
+  > first
+  > second
+
+searching forward returns the position of `f' in \"first\", and so does
+searching backwards with point on \"second\"."
+  (let ((from (point)))
+    (or (when-let* ((range (agent-shell-markdown--blockquote-range from))
+                    (entry (agent-shell-markdown--blockquote-entry :range range))
+                    ((if backwards (< entry from) (> entry from))))
+          entry)
+        (catch 'found
+          (while-let ((start (agent-shell-markdown--search-visible
+                              :property 'agent-shell-markdown-blockquote-rendered
+                              :backwards backwards)))
+            (when-let* ((entry (agent-shell-markdown--blockquote-entry
+                                :range (agent-shell-markdown--blockquote-range start))))
+              (throw 'found entry)))))))
+
+(defun agent-shell-markdown--next-visible-blockquote ()
+  "From point, return the entry of the next visible blockquote, or nil.
+
+For example, with point before a quote rendered from \"> > hello\",
+returns the position of `h'.  See
+`agent-shell-markdown--search-visible-blockquote'."
+  (agent-shell-markdown--search-visible-blockquote))
+
+(defun agent-shell-markdown--previous-visible-blockquote ()
+  "From point, return the entry of the previous visible blockquote, or nil.
+
+For example, with point after a quote rendered from \"> > hello\",
+returns the position of `h'.  See
+`agent-shell-markdown--search-visible-blockquote'."
+  (agent-shell-markdown--search-visible-blockquote :backwards t))
+
+(defun agent-shell-markdown-blockquote-at-point (&optional pos)
+  "Return the markdown quoted by the rendered blockquote at POS (or point).
+
+That's the quote's original markdown, inline markup and fenced code
+blocks included, with its own `>' markers removed.  A quote nested
+inside keeps its markers, being part of what's quoted.  Returns nil
+when POS is not in a rendered blockquote.
+
+For example, a quote rendered from \"> Use **this**:\\n> > nested\\n\"
+returns \"Use **this**:\\n> nested\"."
+  (when-let* ((range (agent-shell-markdown--blockquote-range (or pos (point)))))
+    (string-trim-right
+     (agent-shell-markdown--strip-blockquote-markers
+      (agent-shell-markdown-reconstruct (map-elt range :start) (map-elt range :end))
+      1)
+     "\n+")))
+
+(defun agent-shell-markdown-copy-blockquote-at-point (&optional pos)
+  "Copy the markdown quoted by the blockquote at POS (or point) to the kill ring.
+Copies it as `agent-shell-markdown-blockquote-at-point' returns it.
+Signals a `user-error' when point is not in a rendered blockquote."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode))
+  (interactive)
+  (if-let* ((text (agent-shell-markdown-blockquote-at-point pos)))
+      (progn
+        (kill-new text)
+        (message "Blockquote copied"))
+    (user-error "No blockquote at point")))
+
 (cl-defun agent-shell-markdown--style-blockquotes (&key avoid-ranges complete)
   "Render `>'-prefixed lines as blockquotes with vertical bars.
 
@@ -1832,6 +2170,10 @@ end-of-buffer without `\\n' is treated as still streaming and
 left raw, matching the header behaviour.  Pass COMPLETE non-nil
 when no more text will be appended, so that last line renders too
 \(e.g. a response ending on a quoted line).
+
+Each line is also tagged as quoted (see
+`agent-shell-markdown--tag-blockquote'), so RET copies the quote and
+item navigation stops on it.
 
 Lines inside any of AVOID-RANGES (e.g. fenced code blocks) are
 left untouched."
@@ -1865,7 +2207,8 @@ left untouched."
                                   t)
           (add-text-properties line-start line-end
                                '(agent-shell-markdown-frozen t
-                                                             rear-nonsticky (agent-shell-markdown-frozen))))))))
+                                                             rear-nonsticky (agent-shell-markdown-frozen)))
+          (agent-shell-markdown--tag-blockquote :start line-start :end line-end))))))
 
 (defun agent-shell-markdown--display-width (&optional window)
   "Return a usable display width (in columns) for rendering.
@@ -2005,9 +2348,9 @@ with `emacs-lisp-mode' face properties on the body and a
             ;; panel bg face so its line renders as a tinted blank line.
             ;; RET or mouse-1 on the label kills the body to the kill
             ;; ring.  `content-start' uses insertion-type t so it stays
-            ;; AFTER the inserted prefix, giving the kill-action a
-            ;; stable pointer to body content even though `body-start'
-            ;; itself collapses to the leading vpad's first char.
+            ;; AFTER the inserted prefix, giving a stable pointer to body
+            ;; content even though `body-start' itself collapses to the
+            ;; leading vpad's first char.
             ;; After insertion we carry the body's caller-set properties
             ;; (`invisible', agent-shell-ui block/section markers,
             ;; `read-only', etc.) onto the inserted chars — propertize'd
@@ -2024,26 +2367,8 @@ with `emacs-lisp-mode' face properties on the body and a
                                         "⧉"
                                         'agent-shell-markdown-source-block-copy t)))
                    (content-start (copy-marker (marker-position body-start) t))
-                   (kill-action (lambda ()
-                                  (interactive)
-                                  ;; Locate the body by text property in
-                                  ;; the current buffer so copy works in
-                                  ;; any buffer that received a propertized
-                                  ;; copy of the rendered block (e.g. the
-                                  ;; viewport).
-                                  (when-let* ((start (next-single-property-change
-                                                      (point)
-                                                      'agent-shell-markdown-source-block-body))
-                                              ((get-text-property
-                                                start
-                                                'agent-shell-markdown-source-block-body))
-                                              (end (next-single-property-change
-                                                    start
-                                                    'agent-shell-markdown-source-block-body)))
-                                    (kill-new (buffer-substring-no-properties start end))
-                                    (message "Copied"))))
                    (label-map (agent-shell-markdown--make-ret-binding-map
-                               kill-action))
+                               #'agent-shell-markdown-copy-source-block-at-point))
                    (vpad-line (propertize "\n"
                                           'face 'agent-shell-markdown-source-block
                                           'line-prefix prefix
@@ -2055,12 +2380,13 @@ with `emacs-lisp-mode' face properties on the body and a
                            label-text
                            'face 'agent-shell-markdown-source-block-language
                            'pointer 'hand
+                           'help-echo "Copy block"
                            'keymap label-map
                            'cursor-sensor-functions
                            (agent-shell-markdown--make-hint-sensor
                             (lambda ()
                               (agent-shell-markdown--action-hint
-                               :action kill-action
+                               :action #'agent-shell-markdown-copy-source-block-at-point
                                :keymap label-map
                                :verb "copy")))
                            'agent-shell-markdown-frozen t
@@ -2126,10 +2452,18 @@ with `emacs-lisp-mode' face properties on the body and a
                 ;; Lets framing keep the quote's bars running through
                 ;; the gaps it inserts around the panel (see
                 ;; `agent-shell-markdown--frame-block').
-                (unless (zerop blockquote-depth)
+                (if (zerop blockquote-depth)
+                    (agent-shell-markdown--tag-source-block
+                     :start (marker-position body-start)
+                     :end panel-bottom)
                   (put-text-property (marker-position body-start) panel-bottom
                                      'agent-shell-markdown-blockquote-depth
-                                     blockquote-depth)))))))))
+                                     blockquote-depth)
+                  ;; The panel is part of the quote holding it, so RET
+                  ;; on its body copies the whole quote.
+                  (agent-shell-markdown--tag-blockquote
+                   :start (marker-position body-start)
+                   :end panel-bottom)))))))))
 
 (defconst agent-shell-markdown--table-line-regexp
   (rx line-start
@@ -2262,6 +2596,27 @@ glyph."
     (when carried
       (add-text-properties start (point) carried))))
 
+(defun agent-shell-markdown--list-prefix-width (start content-start)
+  "Return the pixel width before CONTENT-START in a rendered list item.
+START is the beginning of the list line, including any nesting indent.
+
+For example, for the rendered line \"• Item\" with CONTENT-START at
+\"Item\", returns the width of `agent-shell-markdown-list-line-prefix'
+followed by \"• \", which is 60 with the default 4-space prefix and a
+10-pixel monospace font."
+  (let ((indent (concat agent-shell-markdown-list-line-prefix
+                        (buffer-substring start content-start)))
+        (remapping face-remapping-alist)
+        (tabs tab-width))
+    (agent-shell-with-work-buffer
+      (setq-local face-remapping-alist remapping)
+      (setq-local tab-width tabs)
+      (insert indent)
+      (remove-text-properties
+       (point-min) (point-max)
+       '(line-prefix nil wrap-prefix nil invisible nil))
+      (car (buffer-text-pixel-size nil nil t)))))
+
 (cl-defun agent-shell-markdown--render-list-line
     (&key line-start line-end indent-width marker-start marker-end
           content-start)
@@ -2271,8 +2626,8 @@ The marker is replaced with its glyph as real buffer text (so a
 plain copy yields the rendered bullet / checkbox, like the other
 renderers); the original markdown is stashed on
 `agent-shell-markdown-source' for `agent-shell-copy-as-markdown'.
-An ordered `N.' keeps its number.  A display-only `line-prefix'
-adds the base indent, and the line is tagged
+An ordered `N.' keeps its number.  Display prefixes add the base
+indent and align wrapped lines under the item text.  The line is tagged
 `agent-shell-markdown-list-rendered' so `--pad-rendered-blocks'
 frames it.  A checked task item's text gets
 `agent-shell-markdown-list-done'.
@@ -2320,19 +2675,33 @@ reconstructing to `- [x] Done'."
                      agent-shell-markdown-list-checkbox-checked)))
         ;; Replace the whole `- [ ]' run (marker, gap, box) with one glyph.
         (agent-shell-markdown--replace-list-marker
-         marker-start (+ content-start 3) glyph)
-        (unless (equal checkbox " ")
-          (save-excursion
-            (goto-char (+ marker-start (length glyph)))
-            (skip-chars-forward " \t" (marker-position content-end))
-            (add-face-text-property (point) (marker-position content-end)
-                                    'agent-shell-markdown-list-done)))))
+         marker-start (+ content-start 3) glyph)))
      (t
       (agent-shell-markdown--replace-list-marker
        marker-start marker-end
        (agent-shell-markdown--list-bullet (/ indent-width 2)))))
-    (put-text-property line-start (marker-position end)
-                       'line-prefix agent-shell-markdown-list-line-prefix)
+    ;; The glyph replacement leaves point after the glyph.
+    (let ((gap-start (if ordered marker-end (point))))
+      (save-excursion
+        (goto-char gap-start)
+        (skip-chars-forward " \t" content-end)
+        (when (and checkbox (not (equal checkbox " ")))
+          (add-face-text-property (point) content-end
+                                  'agent-shell-markdown-list-done))
+        ;; In units of the buffer's font width, which unlike pixels
+        ;; follow `text-scale-adjust'.
+        (let ((width (/ (float (agent-shell-markdown--list-prefix-width
+                                line-start (point)))
+                        (default-font-width))))
+          ;; Font lock may change the marker or gap face after rendering.
+          (put-text-property gap-start (point)
+                             'display `(space :align-to (,width . width)))
+          (add-text-properties
+           line-start end
+           (list 'line-prefix agent-shell-markdown-list-line-prefix
+                 ;; A prefix string uses the default face, even on a wrapped link.
+                 'wrap-prefix (propertize " " 'display
+                                          `(space :width (,width . width))))))))
     (when source
       (put-text-property line-start (marker-position content-end)
                          'agent-shell-markdown-source source))
@@ -2606,8 +2975,10 @@ shows \"  ▌ ▌ \" and copies as \"> >\\n\"."
                               wrap-prefix nil
                               agent-shell-markdown-source-block-rendered nil
                               agent-shell-markdown-list-rendered nil
-                              agent-shell-markdown-blockquote-depth nil))
+                              agent-shell-markdown-blockquote-depth nil
+                              agent-shell-markdown-blockquote-rendered nil))
     (when blockquote-depth
+      (agent-shell-markdown--tag-blockquote :start start :end (point))
       ;; Same plain cols as a source block panel's `line-prefix', so the
       ;; gap's bars line up with the panel's.
       (let ((prefix (concat "  " (agent-shell-markdown--blockquote-bars
@@ -2791,7 +3162,9 @@ bottom gap waits until no further row / item can fold in, and a list
 directly under a bold numbered line like `**1. Step**' hangs off it
 without a top gap.  Runs of such lines flush against prose get blank
 lines of their own (see
-`agent-shell-markdown--pad-bold-list-lookalikes').  See
+`agent-shell-markdown--pad-bold-list-lookalikes'), as do image and
+document previews standing alone on their lines (see
+`agent-shell-markdown--pad-previews').  See
 `agent-shell-markdown--frame-block' for the per-side rules.
 
 For example, a block the agent emitted flush against the text on
@@ -2830,7 +3203,81 @@ gains a blank line above and below it:
      #'agent-shell-markdown--bold-list-lookalike-p)
     ;; After lists, so a step below a list finds the list's bottom gap
     ;; already in place.
-    (agent-shell-markdown--pad-bold-list-lookalikes start)))
+    (agent-shell-markdown--pad-bold-list-lookalikes start)
+    (agent-shell-markdown--pad-previews start)))
+
+(defun agent-shell-markdown--preview-line-p (pos)
+  "Return non-nil when the line holding POS is an image or document preview.
+That is, a line holding nothing but one rendered preview (tagged
+`agent-shell-markdown-preview') and blanks.
+
+For example, a line holding just a rendered `/tmp/a.png' is a preview
+line, while \"see ![logo](logo.png) here\" is not."
+  (save-excursion
+    (goto-char pos)
+    (beginning-of-line)
+    (skip-chars-forward " \t")
+    (and (get-text-property (point) 'agent-shell-markdown-preview)
+         (progn
+           (goto-char (next-single-property-change
+                       (point) 'agent-shell-markdown-preview nil
+                       (line-end-position)))
+           (looking-at-p "[ \t]*$")))))
+
+(defun agent-shell-markdown--pad-previews (&optional start)
+  "Space each preview line off its neighbours with a single blank line.
+
+Scans from START, or `point-min' when nil.
+
+A preview line (see `agent-shell-markdown--preview-line-p') flush
+against another line gains a blank line on that side (see
+`agent-shell-markdown--insert-block-padding').  A side that is already
+blank is left alone, so two previews in a row share a single blank
+line between them.  As for other rendered blocks, the gap below waits
+until the next line has started streaming in.
+
+For example:
+
+  Here they are:
+  /tmp/a.png
+  /tmp/b.pdf
+  Done.
+
+renders as:
+
+  Here they are:
+
+  [image of a.png]
+
+  [first page of b.pdf]
+
+  Done."
+  (let ((inhibit-field-text-motion t)
+        (pos (or start (point-min))))
+    (save-excursion
+      (while (setq pos (text-property-any pos (point-max)
+                                          'agent-shell-markdown-preview t))
+        (goto-char pos)
+        (let ((line-end (copy-marker (line-end-position))))
+          (when (agent-shell-markdown--preview-line-p pos)
+            ;; Each gap goes in at a line's own newline, rather than
+            ;; ahead of a preview, so it carries none of the preview's
+            ;; properties.  Bottom first, which leaves POS valid for
+            ;; the top.
+            (when (and (< (1+ line-end) (point-max))
+                       (not (agent-shell-markdown--blank-line-at-p
+                             (1+ line-end))))
+              (goto-char line-end)
+              (agent-shell-markdown--insert-block-padding))
+            (goto-char pos)
+            (when-let* ((line-start (line-beginning-position))
+                        ((> line-start (point-min)))
+                        ((not (agent-shell-markdown--blank-line-at-p
+                               (1- line-start)))))
+              (goto-char (1- line-start))
+              (agent-shell-markdown--insert-block-padding)))
+          (setq pos (marker-position line-end))
+          (set-marker line-end nil))))))
 
 (defun agent-shell-markdown--separate-source-blocks (&optional start)
   "Insert a blank line between rendered source blocks that touch.
@@ -3737,7 +4184,11 @@ for pixel-accurate padding of non-ASCII content.
 Each cell on the first physical line of a wrapped row carries
 `agent-shell-markdown-table-cell-start' on its leading padding char so
 `agent-shell-markdown-table-next-cell' / `-previous-cell' can navigate
-logical rows (skipping the visual continuation lines)."
+logical rows (skipping the visual continuation lines).
+
+Every physical line of a cell, padding included, carries the cell's
+whole text on `agent-shell-markdown-table-cell', which
+`agent-shell-markdown-table-cell-at-point' reads."
   (let* ((pipe (if agent-shell-markdown-table-use-unicode-borders "│" "|"))
          (styled-pipe (propertize pipe 'face 'agent-shell-markdown-table-border))
          (wrapped (seq-mapn
@@ -3765,7 +4216,7 @@ logical rows (skipping the visual continuation lines)."
     (dotimes (line-idx max-lines)
       (let ((parts '()))
         (seq-mapn
-         (lambda (cell-lines width force-pixel)
+         (lambda (cell cell-lines width force-pixel)
            (let* ((line (if (< line-idx (length cell-lines))
                             (nth line-idx cell-lines)
                           ""))
@@ -3784,6 +4235,10 @@ logical rows (skipping the visual continuation lines)."
                                   " ")))
              (when row-face
                (add-face-text-property 0 (length padded) row-face t padded))
+             (put-text-property 0 (length padded)
+                                'agent-shell-markdown-table-cell
+                                (substring-no-properties cell)
+                                padded)
              ;; Mark first physical line of each cell as navigable —
              ;; continuation lines of a wrapped row aren't standalone
              ;; cells.  Tag the first content char (index 1, past the
@@ -3792,7 +4247,7 @@ logical rows (skipping the visual continuation lines)."
              (when (and (zerop line-idx) (> (length padded) 1))
                (put-text-property 1 2 'agent-shell-markdown-table-cell-start t padded))
              (push padded parts)))
-         wrapped col-widths force-pixel-flags)
+         processed-cells wrapped col-widths force-pixel-flags)
         (push (concat styled-pipe
                       (string-join (nreverse parts) styled-pipe)
                       styled-pipe)
@@ -3858,6 +4313,37 @@ allocated narrower than its natural total, see
             (setq col (1+ col))))))
     min-widths))
 
+(defvar-keymap agent-shell-markdown--table-cell-map
+  :doc "Keymap active over a rendered table cell."
+  "RET" #'agent-shell-markdown-copy-table-cell-at-point)
+
+(cl-defun agent-shell-markdown--tag-table (&key start end)
+  "Make the rendered table across [START, END) copy cells on RET.
+
+Binds `agent-shell-markdown--table-cell-map' on its cells, borders left
+alone, wherever nothing inside a cell (a link, say) binds keys of its
+own.  A click only moves point, as on any other text.
+
+The span's `rear-nonsticky' was replaced by the table's own, so this
+also marks these properties rear-nonsticky again, which is what stops
+a link's hint at its last character rather than one position past it.
+
+For example, tagging the row `│ a │ docs │', `docs' rendering a link,
+leaves `docs' opening its URL on RET and the rest of the row copying
+the cell under point."
+  (let ((pos start))
+    (while (< pos end)
+      (let ((next (min (next-single-property-change pos 'keymap nil end)
+                       (next-single-property-change
+                        pos 'agent-shell-markdown-table-cell nil end))))
+        (when (and (get-text-property pos 'agent-shell-markdown-table-cell)
+                   (not (get-text-property pos 'keymap)))
+          (add-text-properties pos next
+                               (list 'keymap agent-shell-markdown--table-cell-map)))
+        (setq pos next))))
+  (dolist (property '(keymap cursor-sensor-functions))
+    (agent-shell-markdown--add-rear-nonsticky start end property)))
+
 (defun agent-shell-markdown--render-table (table)
   "Render TABLE by replacing [:start, :end] with the rendered :source.
 
@@ -3916,13 +4402,7 @@ rendered region from inheriting either of our two properties."
       ;; follow-up pass and would otherwise render mostly greyed out.
       (agent-shell-markdown--mirror-face-to-font-lock-face table-start end)
       (put-text-property table-start end 'fontified t)
-      ;; A table echoes no hint of its own, but the blanket
-      ;; `rear-nonsticky' above replaced what a link rendered inside a
-      ;; cell left there.  Re-adding `cursor-sensor-functions' is what
-      ;; stops that link's hint at its last character, rather than
-      ;; answering one position past it.
-      (agent-shell-markdown--add-rear-nonsticky
-       table-start end 'cursor-sensor-functions))))
+      (agent-shell-markdown--tag-table :start table-start :end end))))
 
 (defun agent-shell-markdown-rerender-tables ()
   "Re-lay out tables whose stored width no longer matches the display.
@@ -4067,19 +4547,28 @@ Creates a fresh image from the current one's file with the new
 property, and records WINDOW-WIDTH as the width it is now sized
 against.  A no-op unless the region actually holds a file image.
 
+A document preview whose markup asks for no width of its own is
+bounded by a square instead (see
+`agent-shell-markdown-document-max-size'), so its `:max-height' moves
+with MAX-WIDTH.
+
 An image already at MAX-WIDTH only gets WINDOW-WIDTH recorded: a
 pixel-sized image sees the same MAX-WIDTH at every window width, so
 re-creating and flushing it on each resize would be wasted work."
   (when-let* ((image (get-text-property start 'display))
               ((eq (car-safe image) 'image))
               (file (image-property image :file)))
-    (when-let* (((not (eql max-width (image-property image :max-width))))
-                (resized (create-image
-                          file nil nil
-                          :max-width max-width
-                          :max-height (image-property image :max-height))))
-      (image-flush resized t)
-      (put-text-property start end 'display resized))
+    (let ((max-height (if (agent-shell-markdown--boxed-image-p start)
+                          max-width
+                        (image-property image :max-height))))
+      (when-let* (((not (and (eql max-width (image-property image :max-width))
+                             (eql max-height (image-property image :max-height)))))
+                  (resized (create-image
+                            file nil nil
+                            :max-width max-width
+                            :max-height max-height)))
+        (image-flush resized t)
+        (put-text-property start end 'display resized)))
     (put-text-property start end
                        'agent-shell-markdown-image-window-width window-width)))
 
@@ -4089,14 +4578,15 @@ re-creating and flushing it on each resize would be wasted work."
 Each image sized against the window carries, on
 `agent-shell-markdown-image-width-ratio', how its width tracks the
 window: an explicit `{width=N%}' fraction, or the symbol `default'
-when it comes from `agent-shell-markdown-image-max-width'.  It also
+when it comes from `agent-shell-markdown-image-max-width' (`document'
+when from `agent-shell-markdown-document-max-size').  It also
 carries the window pixel width it was sized against on
 `agent-shell-markdown-image-window-width' (see
 `agent-shell-markdown--replace-images').  For only those images whose
 stored width differs from the display, this recomputes `:max-width' at
-the current width -- from the stored fraction, or, for `default', by
-re-reading `agent-shell-markdown-image-max-width' live so a changed
-setting applies.
+the current width -- from the stored fraction, or, for `default' and
+`document', by re-reading their setting live so a changed setting
+applies.
 Images the markup itself sizes in pixels carry no ratio and are left
 untouched; an image first sized off-screen or at another width is
 re-sized once shown at a different width.
@@ -4130,7 +4620,7 @@ the current width, so it is safe to call on display and on resize."
                  beg (prop-match-end match)
                  (if (numberp ratio)
                      (round (* ratio width))
-                   (agent-shell-markdown--image-max-width))
+                   (agent-shell-markdown--setting-max-width ratio))
                  width))))))
       (restore-buffer-modified-p modified))))
 
@@ -4142,13 +4632,16 @@ image in the buffer does.  Either way that includes the ones the
 markdown sizes itself (`{width=300}' or `{width=50%}'): widening a
 whole buffer that visibly skipped some of its images would be no use.
 
-A buffer-wide step moves `agent-shell-markdown-image-max-width'
-buffer-locally, for the images following it, and steps each remaining
+A buffer-wide step moves `agent-shell-markdown-image-max-width' and
+`agent-shell-markdown-document-max-size' buffer-locally, for the
+images following them, and steps each remaining
 image on its own size.  Nothing outside the buffer changes: not the
 setting, not another buffer's images.
 
 The step is 50 pixels for a pixel width or 0.1 of the window for a
 ratio, so 300 becomes 350 and 0.4 becomes 0.5."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode))
   (interactive)
   (agent-shell-markdown--scale-images :direction 1))
 
@@ -4157,6 +4650,8 @@ ratio, so 300 becomes 350 and 0.4 becomes 0.5."
 
 Inverse of `agent-shell-markdown-image-scale-increase', stopping at
 50 pixels or a 0.1 ratio."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode))
   (interactive)
   (agent-shell-markdown--scale-images :direction -1))
 
@@ -4176,6 +4671,8 @@ Undoes `agent-shell-markdown-image-scale-increase' and
 `agent-shell-markdown-image-scale-decrease'.  Signals an error in a
 buffer holding no image and carrying no scaling of its own, there
 being nothing to reset."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode))
   (interactive)
   (unless (or (agent-shell-markdown--reset-image-at-point)
               (agent-shell-markdown--reset-images))
@@ -4185,19 +4682,20 @@ being nothing to reset."
   "Step the image at point, or every image in the buffer, by DIRECTION.
 DIRECTION is 1 to widen or -1 to narrow.  Falls back to the whole
 buffer when point isn't on an image, stepping
-`agent-shell-markdown-image-max-width' buffer-locally for the images
-following it and each remaining image on its own size.  See
+`agent-shell-markdown-image-max-width' and
+`agent-shell-markdown-document-max-size' buffer-locally for the images
+following them and each remaining image on its own size.  See
 `agent-shell-markdown-image-scale-increase' for the step sizes."
   (unless (agent-shell-markdown--scale-image-at-point :direction direction)
     ;; Buffer-local, so scaling one buffer leaves the user's setting (and
     ;; every other buffer's images) alone.  Stepping reads the effective
     ;; value, so the first step starts from whatever they configured.
     (setq-local agent-shell-markdown-image-max-width
-                (if (floatp agent-shell-markdown-image-max-width)
-                    (agent-shell-markdown--step-ratio
-                     agent-shell-markdown-image-max-width direction)
-                  (agent-shell-markdown--step-pixels
-                   agent-shell-markdown-image-max-width direction)))
+                (agent-shell-markdown--step-max-width
+                 agent-shell-markdown-image-max-width direction))
+    (setq-local agent-shell-markdown-document-max-size
+                (agent-shell-markdown--step-max-width
+                 agent-shell-markdown-document-max-size direction))
     (agent-shell-markdown--scale-self-sized-images :direction direction)
     (agent-shell-markdown-rerender-images :force t)
     (message "Image width: %s"
@@ -4239,8 +4737,8 @@ the window and a `{width=300}' one 350 pixels."
                    (end (prop-match-end match))
                    (ratio (get-text-property
                            start 'agent-shell-markdown-image-width-ratio)))
-              ;; `default' images follow the setting stepped by the caller,
-              ;; so they're left for its re-render.
+              ;; `default' and `document' images follow the settings
+              ;; stepped by the caller, so they're left for its re-render.
               (cond ((numberp ratio)
                      (put-text-property start end
                                         'agent-shell-markdown-image-width-ratio
@@ -4329,9 +4827,10 @@ whole buffer."
 (defun agent-shell-markdown--reset-images ()
   "Return non-nil after re-sizing every image in the buffer to its rendered size.
 
-Also drops the buffer's own `agent-shell-markdown-image-max-width'
-\(see `agent-shell-markdown--scale-images'), so images following that
-setting go back to the width it is configured with.
+Also drops the buffer's own `agent-shell-markdown-image-max-width' and
+`agent-shell-markdown-document-max-size' (see
+`agent-shell-markdown--scale-images'), so images following those
+settings go back to the widths they are configured with.
 
 Nil when the buffer holds no image and carries no scaling of its own,
 there being nothing to reset, or when it isn't displayed, there being
@@ -4342,11 +4841,14 @@ no width to measure ratios against."
     (let ((modified (buffer-modified-p))
           (inhibit-read-only t)
           (buffer-undo-list t)
-          (scaled (local-variable-p 'agent-shell-markdown-image-max-width))
+          (scaled (or (local-variable-p 'agent-shell-markdown-image-max-width)
+                      (local-variable-p 'agent-shell-markdown-document-max-size)))
           (count 0))
-      ;; Before re-sizing, so `default'-sized images resolve against the
-      ;; configured width rather than this buffer's stepped one.
+      ;; Before re-sizing, so `default'- and `document'-sized images
+      ;; resolve against the configured widths rather than this buffer's
+      ;; stepped ones.
       (kill-local-variable 'agent-shell-markdown-image-max-width)
+      (kill-local-variable 'agent-shell-markdown-document-max-size)
       (save-excursion
         (goto-char (point-min))
         (let (match)
@@ -4371,7 +4873,9 @@ WINDOW-WIDTH is the window body width to resolve ratios against.
 
 Restores the sizing `agent-shell-markdown--replace-images' gave the
 image: the width its stashed markdown asks for, or, absent one,
-tracking `agent-shell-markdown-image-max-width' on `default' again.
+tracking `agent-shell-markdown-image-max-width' on `default' again
+\(`agent-shell-markdown-document-max-size' on `document', for a
+document preview).
 
 For example, an image stashing `![a](a.png){width=300}' is re-sized
 to 300 and 300 returned, whatever it had been scaled to; one stashing
@@ -4381,9 +4885,9 @@ to 300 and 300 returned, whatever it had been scaled to; one stashing
          ;; image's ratio, so a reset image is sized as first rendered.
          (ratio (cond ((map-elt attributes :max-width-ratio))
                       ((map-elt attributes :max-width) nil)
-                      (t 'default)))
+                      (t (agent-shell-markdown--image-setting start))))
          (max-width (cond ((numberp ratio) (round (* ratio window-width)))
-                          (ratio (agent-shell-markdown--image-max-width))
+                          (ratio (agent-shell-markdown--setting-max-width ratio))
                           (t (map-elt attributes :max-width)))))
     (if ratio
         (put-text-property start end
@@ -4532,18 +5036,20 @@ text at the start of the buffer, returns (1 . 3)."
 (defun agent-shell-markdown--image-tracked-ratio (position)
   "Return the window fraction the image at POSITION tracks, or nil.
 That's its `{width=N%}' fraction, or, for an image following
-`agent-shell-markdown-image-max-width', that setting when it is a
+`agent-shell-markdown-image-max-width' (a document preview following
+`agent-shell-markdown-document-max-size'), that setting when it is a
 ratio.  Nil for an image sized in pixels, which doesn't track the
 window.
 
 For example, returns 0.5 for a `{width=50%}' image, 0.4 for one
 following the setting while it holds 0.4, and nil for a `{width=300}'
 one or one following the setting while it holds 300."
-  (if (eq (get-text-property position 'agent-shell-markdown-image-width-ratio)
-          'default)
-      (when (floatp agent-shell-markdown-image-max-width)
-        agent-shell-markdown-image-max-width)
-    (get-text-property position 'agent-shell-markdown-image-width-ratio)))
+  (pcase (get-text-property position 'agent-shell-markdown-image-width-ratio)
+    ('default (when (floatp agent-shell-markdown-image-max-width)
+                agent-shell-markdown-image-max-width))
+    ('document (when (floatp agent-shell-markdown-document-max-size)
+                 agent-shell-markdown-document-max-size))
+    (ratio ratio)))
 
 (defun agent-shell-markdown--step-ratio (ratio direction)
   "Return RATIO stepped by 0.1 in DIRECTION, within 0.1 and the full window.
@@ -4552,6 +5058,16 @@ DIRECTION is 1 to widen or -1 to narrow, so 0.4 steps to 0.5 and
   ;; Re-round to a tenth so repeated steps stay on 0.1 boundaries
   ;; rather than drifting with float error.
   (min 1.0 (max 0.1 (/ (round (* 10 (+ ratio (* direction 0.1)))) 10.0))))
+
+(defun agent-shell-markdown--step-max-width (max-width direction)
+  "Return MAX-WIDTH, a ratio or pixels, stepped in DIRECTION.
+See `agent-shell-markdown--step-ratio' and
+`agent-shell-markdown--step-pixels'.
+
+For example, with DIRECTION 1, 0.4 steps to 0.5 and 300 to 350."
+  (if (floatp max-width)
+      (agent-shell-markdown--step-ratio max-width direction)
+    (agent-shell-markdown--step-pixels max-width direction)))
 
 (defun agent-shell-markdown--step-pixels (pixels direction)
   "Return PIXELS stepped by 50 in DIRECTION, no narrower than 50.
@@ -4704,22 +5220,30 @@ Returns nil when POS is not on a rendered link."
   (get-text-property (or pos (point)) 'agent-shell-markdown-url))
 
 (defun agent-shell-markdown-source-block-at-point (&optional pos)
-  "Return the rendered fenced code block body at POS (or point), when available.
+  "Return the body of the rendered code block at POS (or point), or nil.
 
-Returns the code body (without the fences or the language label) when
-POS lands on a rendered block's body, the region the renderer tags
-with `agent-shell-markdown-source-block-body'.  Returns nil otherwise;
-the language label above the body copies its own body via RET."
-  (setq pos (or pos (point)))
-  (when (get-text-property pos 'agent-shell-markdown-source-block-body)
+The body is the code without its fences or language label.  POS may be
+anywhere in the block's panel, its label and padding lines included,
+that is the region tagged `agent-shell-markdown-source-block-rendered'.
+
+For example, with POS on the \"python ⧉\" label of a block rendered
+from \"```python\\ndef foo():\\n    return 1\\n```\", returns
+\"def foo():\\n    return 1\"."
+  (when-let* ((pos (or pos (point)))
+              ((get-text-property pos 'agent-shell-markdown-source-block-rendered))
+              (body-start (text-property-any
+                           (previous-single-property-change
+                            (min (1+ pos) (point-max))
+                            'agent-shell-markdown-source-block-rendered
+                            nil (point-min))
+                           (next-single-property-change
+                            pos 'agent-shell-markdown-source-block-rendered
+                            nil (point-max))
+                           'agent-shell-markdown-source-block-body t)))
     (buffer-substring-no-properties
-     (or (previous-single-property-change
-          (min (1+ pos) (point-max))
-          'agent-shell-markdown-source-block-body)
-         (point-min))
-     (or (next-single-property-change
-          pos 'agent-shell-markdown-source-block-body)
-         (point-max)))))
+     body-start
+     (next-single-property-change
+      body-start 'agent-shell-markdown-source-block-body nil (point-max)))))
 
 (cl-defun agent-shell-markdown--render-table-source (&key source window)
   "Render SOURCE (markdown table text) to a propertized string.
@@ -4867,6 +5391,8 @@ For example, with point inside cell `A' of:
 
 a single call lands point on `B', another lands on `1', another
 on `2', and a fourth signals `No more cells left'."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode))
   (interactive)
   (agent-shell-markdown-table--move-cell :forward))
 
@@ -4877,8 +5403,158 @@ row.  Skips the separator row.  Signals `No more cells left'
 when point is at or before the first cell of the table at point.
 
 Inverse of `agent-shell-markdown-table-next-cell'."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode))
   (interactive)
   (agent-shell-markdown-table--move-cell :backward))
+
+(defun agent-shell-markdown-table-cell-at-point (&optional pos)
+  "Return the text of the rendered table cell at POS (or point), or nil.
+
+That's the cell's rendered text, whole even when it wraps over several
+lines.  Returns nil when POS is not in a table cell, a border for
+example.
+
+For example, with point anywhere in the wrapped `this is a much'
+cell of:
+
+  │ A     │ B              │
+  ├───────┼────────────────┤
+  │ short │ this is a much │
+  │       │ longer text    │
+
+returns \"this is a much longer text\"."
+  (get-text-property (or pos (point)) 'agent-shell-markdown-table-cell))
+
+(defun agent-shell-markdown-copy-table-cell-at-point (&optional pos)
+  "Copy the text of the table cell at POS (or point) to the kill ring.
+Copies it as `agent-shell-markdown-table-cell-at-point' returns it.
+Signals a `user-error' when point is not in a rendered table cell."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode))
+  (interactive)
+  (if-let* ((text (agent-shell-markdown-table-cell-at-point pos)))
+      (progn
+        (kill-new text)
+        (message "Table cell copied"))
+    (user-error "No table cell at point")))
+
+(defvar-local agent-shell-markdown--active-table-cell-overlays nil
+  "Overlays highlighting the table cell at point.
+Kept by `agent-shell-markdown--highlight-table-cell-at-point'.")
+
+(defun agent-shell-markdown--handle-point-in-table ()
+  "Highlight the table cell at point, echoing the key copying it.
+
+Highlights through `agent-shell-markdown--highlight-table-cell-at-point',
+and echoes each time point lands on another cell, unless what's at
+point binds keys of its own (a link, say) and echoes its own hint.
+
+For example, TAB from cell `A' to cell `B' highlights `B' and echoes
+\"Press RET to copy cell\"."
+  (let ((overlays agent-shell-markdown--active-table-cell-overlays))
+    (agent-shell-markdown--highlight-table-cell-at-point)
+    (when-let* ((agent-shell-markdown--active-table-cell-overlays)
+                ((not (eq overlays
+                          agent-shell-markdown--active-table-cell-overlays)))
+                ((eq (get-text-property (point) 'keymap)
+                     agent-shell-markdown--table-cell-map))
+                (hint (agent-shell-markdown--action-hint
+                       :action #'agent-shell-markdown-copy-table-cell-at-point
+                       :keymap agent-shell-markdown--table-cell-map
+                       :verb "copy cell")))
+      (agent-shell-markdown--echo-hint hint))))
+
+(defun agent-shell-markdown--highlight-table-cell-at-point ()
+  "Highlight the table cell at point, if any.
+
+Highlights a cell styled as `agent-shell-markdown-table-active-cell'."
+  (let ((ranges (agent-shell-markdown--table-cell-ranges (point)))
+        (overlays agent-shell-markdown--active-table-cell-overlays))
+    (unless (and (equal ranges
+                        (seq-map (lambda (overlay)
+                                   (cons (overlay-start overlay)
+                                         (overlay-end overlay)))
+                                 overlays))
+                 (seq-every-p (lambda (overlay)
+                                (eq (overlay-get overlay 'window)
+                                    (selected-window)))
+                              overlays))
+      (seq-do #'delete-overlay overlays)
+      (setq agent-shell-markdown--active-table-cell-overlays
+            (seq-map (lambda (range)
+                       (let ((overlay (make-overlay (car range) (cdr range))))
+                         (overlay-put overlay 'face
+                                      'agent-shell-markdown-table-active-cell)
+                         (overlay-put overlay 'window (selected-window))
+                         (overlay-put overlay 'evaporate t)
+                         overlay))
+                     ranges)))))
+
+(defun agent-shell-markdown--table-cell-ranges (position)
+  "Return the (START . END) ranges of the table cell at POSITION.
+Nil when POSITION isn't in a rendered table cell.
+
+That's one range per line of the cell's row, a wrapped row having
+several, each spanning the cell's text and padding between its pipes.
+
+For example, with POSITION in the wrapped `this is a much' cell of:
+
+  │ A     │ B              │
+  ├───────┼────────────────┤
+  │ short │ this is a much │
+  │       │ longer text    │
+
+returns the ranges of ` this is a much ' and ` longer text    '."
+  (when (get-text-property position 'agent-shell-markdown-table-cell)
+    (save-excursion
+      (goto-char position)
+      (let ((column (seq-count (lambda (border)
+                                 (< border position))
+                               (agent-shell-markdown--table-line-borders)))
+            (ranges nil))
+        ;; Up to the row's first line, the one carrying its cell starts.
+        (while (and (not (text-property-any
+                          (line-beginning-position) (line-end-position)
+                          'agent-shell-markdown-table-cell-start t))
+                    (zerop (forward-line -1))))
+        (while (progn
+                 (let ((borders (agent-shell-markdown--table-line-borders)))
+                   (push (cons (1+ (seq-elt borders (1- column)))
+                               (seq-elt borders column))
+                         ranges))
+                 (and (zerop (forward-line 1))
+                      (agent-shell-markdown--table-continuation-line-p))))
+        (nreverse ranges)))))
+
+(defun agent-shell-markdown--table-line-borders ()
+  "Return the positions of the current line's characters outside a cell.
+Those are a data row's pipes, in order.  Nil on a line without cells.
+
+For example, on the line `│ 1 │ 2 │' starting at position 10, returns
+\(10 14 18), and on the separator row `├───┼───┤' returns nil."
+  (when (text-property-not-all (line-beginning-position) (line-end-position)
+                               'agent-shell-markdown-table-cell nil)
+    (seq-remove (lambda (pos)
+                  (get-text-property pos 'agent-shell-markdown-table-cell))
+                (number-sequence (line-beginning-position)
+                                 (1- (line-end-position))))))
+
+(defun agent-shell-markdown--table-continuation-line-p ()
+  "Return non-nil if the current line continues a wrapped table row.
+That's a line with cells but no cell starts, which only a row's first
+line carries.
+
+For example, in the wrapped row:
+
+  │ short │ this is a much │
+  │       │ longer text    │
+
+returns nil on the first line and non-nil on the second."
+  (and (text-property-not-all (line-beginning-position) (line-end-position)
+                              'agent-shell-markdown-table-cell nil)
+       (not (text-property-any (line-beginning-position) (line-end-position)
+                               'agent-shell-markdown-table-cell-start t))))
 
 (defun agent-shell-markdown-table--move-cell (direction)
   "Move point to the next or previous cell in the table at point.
@@ -5121,6 +5797,56 @@ whose stickiness would otherwise be dropped."
                                    (delq property (copy-sequence sticky)))))
         (setq pos next)))))
 
+(defun agent-shell-markdown--mouse-press-p ()
+  "Return non-nil if the last input was a mouse button press.
+That's the first half of a click, its release still to come.
+
+For example, returns non-nil while `down-mouse-1' runs, and nil while
+the `mouse-1' that follows it runs."
+  (and (mouse-event-p last-input-event)
+       (memq 'down (event-modifiers last-input-event))))
+
+(defvar agent-shell-markdown--pending-hint nil
+  "Hint waiting for the current mouse click to finish, or nil.
+Set by `agent-shell-markdown--echo-hint'.")
+
+(defun agent-shell-markdown--echo-hint (text)
+  "Echo TEXT in the echo area without logging it to *Messages*.
+
+Hints echo again whenever point lands on what they describe, so logging
+them would only bury the messages worth keeping.  Like `agent-shell--echo',
+which this file can't use without requiring `agent-shell'.
+
+When a mouse press moved point there, the release that follows would
+clear the echo area at once, so TEXT waits for the click to finish (see
+`agent-shell-markdown--echo-pending-hint').
+
+For example, TEXT \"Press RET to copy cell\" shows in the echo area and
+leaves *Messages* as it was."
+  (if (agent-shell-markdown--mouse-press-p)
+      (progn
+        (setq agent-shell-markdown--pending-hint text)
+        (add-hook 'post-command-hook #'agent-shell-markdown--echo-pending-hint))
+    (let ((message-log-max nil))
+      (message "%s" text))))
+
+(defun agent-shell-markdown--echo-pending-hint ()
+  "Echo the hint a mouse press left pending, once its click finishes.
+
+Waits through the press itself, then echoes after whichever command the
+release ran, unless that command echoed something of its own (a copy
+confirmation, say), which the hint would otherwise hide.
+
+For example, clicking into a blockquote leaves \"Press RET to copy
+quote\" showing, while clicking a code block's label leaves \"Code
+block copied\"."
+  (unless (agent-shell-markdown--mouse-press-p)
+    (remove-hook 'post-command-hook #'agent-shell-markdown--echo-pending-hint)
+    (when-let* ((text agent-shell-markdown--pending-hint)
+                ((not (current-message))))
+      (agent-shell-markdown--echo-hint text))
+    (setq agent-shell-markdown--pending-hint nil)))
+
 (defun agent-shell-markdown--make-hint-sensor (hint)
   "Return a `cursor-sensor-functions' value echoing HINT on entry.
 
@@ -5136,28 +5862,34 @@ nil (its key is unbound there) leaves the echo area alone."
   (list (lambda (_window _old-pos sensor-action)
           (when (eq sensor-action 'entered)
             (when-let* ((text (funcall hint)))
-              (message "%s" text))))))
+              (agent-shell-markdown--echo-hint text))))))
 
-(cl-defun agent-shell-markdown--image-hint (&key action keymap)
+(cl-defun agent-shell-markdown--image-hint (&key action keymap file)
   "Return the hint text for an image ACTION opens via KEYMAP.
 
-Names the key that opens the image, followed by whichever of the keys
-that widen, narrow and reset it are bound here.  Resizing is bound at
-mode level (see `agent-shell-viewport-view-mode-map'), so an image
-carries no keys of its own for it -- the hint is what makes it
-discoverable.  Returns nil when not even ACTION is bound.
+Names the key that opens the image and FILE, the path it opens, as a
+link's hint names its target (abbreviated, as in `~/', see
+`abbreviate-file-name').  Then follow whichever of the keys that
+widen, narrow and reset it are bound here.
+Resizing is bound at mode level (see
+`agent-shell-viewport-view-mode-map'), so an image carries no keys of
+its own for it -- the hint is what makes it discoverable.  Returns nil
+when not even ACTION is bound.
 
 Each resizing action is looked up under either name it goes by:
 `agent-shell-mode' binds its own wrappers, so `+' still self-inserts
 while typing a prompt, where the viewport binds the commands below
 directly.
 
-For example, this returns \"Press RET to open image, +/-/0 to
-resize\" in a shell buffer, and \"Press RET to open image\" where
-resizing isn't bound."
-  (when-let* ((open-hint (agent-shell-markdown--action-hint :action action
-                                                            :keymap keymap
-                                                            :verb "open image")))
+For example, with FILE \"/tmp/a.png\" this returns \"Press RET to
+open: /tmp/a.png, +/-/0 to resize\" in a shell buffer, and \"Press
+RET to open: /tmp/a.png\" where resizing isn't bound.
+FILE \"/home/me/a.png\", in home directory /home/me, reads
+\"~/a.png\"."
+  (when-let* ((open-hint (agent-shell-markdown--action-hint
+                          :action action
+                          :keymap keymap
+                          :verb (concat "open: " (abbreviate-file-name file)))))
     (concat
      open-hint
      (when-let* ((scale-keys (seq-keep
@@ -5386,12 +6118,18 @@ Return non-nil if handled, nil otherwise.
 
 Text/navigable files open in Emacs, jumping to the `#Lnnn' line when URL
 carries one and selecting the lines when it carries a `#Lnnn-Lnnn'
-range (see `agent-shell-markdown-visit-file').  Binary files (which
-Emacs can't usefully display) instead prompt to open with the operating
-system's default program, ignoring any line (a line number is
-meaningless for binary)."
+range (see `agent-shell-markdown-visit-file').  So do images Emacs can
+display, like \"file:///tmp/meme.png\" in a graphical frame, and PDFs
+there too (shown by `doc-view' or the like), matching what RET on their
+first-page preview opens.  Other binary files (which Emacs can't
+usefully display) instead prompt to open with the operating system's
+default program, ignoring any line (a line number is meaningless for
+binary)."
   (when-let* ((parsed (agent-shell-markdown--parse-local-link url)))
-    (if (agent-shell-markdown--binary-file-p (map-elt parsed :file))
+    (if (and (agent-shell-markdown--binary-file-p (map-elt parsed :file))
+             (not (and (display-images-p)
+                       (or (image-supported-file-p (map-elt parsed :file))
+                           (agent-shell-markdown--pdf-file-p (map-elt parsed :file))))))
         (agent-shell-markdown--open-externally (map-elt parsed :file))
       (agent-shell-markdown-visit-file
        :file (map-elt parsed :file)
@@ -5685,12 +6423,241 @@ an image."
                                            :file cache-path
                                            :content-type-prefix "image/"))))
 
+(cl-defun agent-shell-markdown--local-image-path (&key path image-cache-directory)
+  "Return a local file path `create-image' can load for the image at PATH.
+
+Returns PATH itself when it is local.  A remote PATH (say, over TRAMP)
+is copied into IMAGE-CACHE-DIRECTORY, since `create-image' only reads
+local files, and the copy's path is returned instead.  The copy is named
+from the md5 of PATH and its modification time, so a re-render reuses it
+while an edited image is copied afresh.  Returns nil for a remote PATH
+when IMAGE-CACHE-DIRECTORY is nil or the copy fails.
+
+For example, \"/tmp/a.png\" returns \"/tmp/a.png\", whereas
+\"/ssh:host:/tmp/a.png\" returns a path like
+\"IMAGE-CACHE-DIRECTORY/3f2a...9c.png\"."
+  (if (not (file-remote-p path))
+      path
+    (when-let* (((stringp image-cache-directory))
+                (modified (file-attribute-modification-time
+                           (ignore-errors (file-attributes path))))
+                (cache-path (expand-file-name
+                             (format "%s%s"
+                                     (md5 (format "%s|%s" path modified))
+                                     (file-name-extension path t))
+                             image-cache-directory)))
+      (if (file-exists-p cache-path)
+          cache-path
+        (ignore-errors
+          (make-directory image-cache-directory t)
+          (copy-file path cache-path t)
+          cache-path)))))
+
+(defconst agent-shell-markdown--document-preview-timeout 10
+  "Seconds a document preview command may run before it is abandoned.")
+
+(defvar agent-shell-markdown--document-preview-failures (make-hash-table :test 'equal)
+  "Document preview PNG paths that failed to render, so they aren't retried.")
+
+(defun agent-shell-markdown--pdf-file-p (path)
+  "Return non-nil when PATH names a PDF, judging by its extension.
+
+For example, \"/tmp/report.PDF\" returns t and \"/tmp/talk.key\" nil."
+  (equal (downcase (or (file-name-extension path) "")) "pdf"))
+
+(defun agent-shell-markdown--run-document-command (command &optional buffer)
+  "Return non-nil when COMMAND exits successfully in time.
+
+Runs COMMAND, a list of program and arguments, inserting its output into
+BUFFER when given.  Gives up, killing it, once it outlives
+`agent-shell-markdown--document-preview-timeout', as Quick Look does on
+some files.  COMMAND gets no input, so a password-protected file fails
+rather than prompting.
+
+For example, (\"gs\" \"--version\") returns t, with the version in
+BUFFER when given."
+  (let ((process (make-process :name "agent-shell-document-preview"
+                               :command command
+                               :buffer buffer
+                               :connection-type 'pipe
+                               :sentinel #'ignore
+                               :noquery t))
+        (deadline (+ (float-time) agent-shell-markdown--document-preview-timeout)))
+    (process-send-eof process)
+    (while (and (process-live-p process)
+                (< (float-time) deadline))
+      ;; This runs mid-render, so an integer JUST-THIS-ONE keeps other
+      ;; processes' filters and timers from running in the meantime.
+      (accept-process-output process 0.05 nil 1))
+    (if (process-live-p process)
+        (progn
+          (delete-process process)
+          nil)
+      ;; Collect any output still in flight when it exited.
+      (while (accept-process-output process 0 nil 1))
+      (zerop (process-exit-status process)))))
+
+(defun agent-shell-markdown--macos-composite-content-p (file)
+  "Return non-nil when macOS classifies FILE as a document.
+
+That is when the content types Spotlight reports for FILE (via mdls)
+include `public.composite-content', as PDF, Office, Pages, Numbers and
+Keynote files do, while plain text, source code, images and video
+don't.
+
+For example, returns non-nil for \"/tmp/talk.key\" and nil for
+\"/tmp/notes.el\"."
+  (with-temp-buffer
+    (and (agent-shell-markdown--run-document-command
+          (list "mdls" "-raw" "-name" "kMDItemContentTypeTree" file)
+          (current-buffer))
+         (progn
+           (goto-char (point-min))
+           (search-forward "\"public.composite-content\"" nil t)))))
+
+(defun agent-shell-markdown--macos-quick-look-preview (file png)
+  "Return non-nil once Quick Look has rendered FILE's first page into PNG.
+
+qlmanage writes its thumbnail as FILE's name plus \".png\" into a
+directory of its own, so it renders into a temporary one and the result
+is moved to PNG."
+  (let ((directory (make-temp-file "agent-shell-quick-look" t)))
+    (unwind-protect
+        (when-let* (((agent-shell-markdown--run-document-command
+                      (list "qlmanage" "-t" "-s" "800" "-o" directory file)))
+                    (thumbnail (expand-file-name
+                                (concat (file-name-nondirectory file) ".png")
+                                directory))
+                    ((file-exists-p thumbnail)))
+          (rename-file thumbnail png t)
+          t)
+      (delete-directory directory t))))
+
+(defun agent-shell-markdown--mutool-preview (pdf png)
+  "Return non-nil once mutool has rendered the first page of PDF into PNG."
+  (agent-shell-markdown--run-document-command
+   (list "mutool" "draw" "-r" "150" "-o" png pdf "1")))
+
+(defun agent-shell-markdown--pdftoppm-preview (pdf png)
+  "Return non-nil once pdftoppm has rendered the first page of PDF into PNG."
+  (agent-shell-markdown--run-document-command
+   ;; pdftoppm appends the .png extension itself.
+   (list "pdftoppm" "-png" "-r" "150" "-f" "1" "-l" "1" "-singlefile"
+         pdf (file-name-sans-extension png))))
+
+(defun agent-shell-markdown--ghostscript-preview (pdf png)
+  "Return non-nil once Ghostscript has rendered the first page of PDF into PNG."
+  (agent-shell-markdown--run-document-command
+   (list "gs" "-q" "-dSAFER" "-dBATCH" "-dNOPAUSE"
+         "-sDEVICE=png16m" "-r150" "-dFirstPage=1" "-dLastPage=1"
+         ;; Ghostscript reads `%' in the output file as a page number
+         ;; format.
+         (concat "-sOutputFile=" (string-replace "%" "%%" png))
+         pdf)))
+
+(defun agent-shell-markdown--document-preview-handler (file)
+  "Return the first of `agent-shell-markdown-document-preview-handlers' for FILE.
+
+That is the first whose `:command' is installed and which takes FILE,
+by its `:extensions' or its `:supports' function.  A `:supports'
+function only sees local files, querying a remote one being too slow to
+do mid-render.  Nil when no handler takes FILE.
+
+For example, on macOS \"/tmp/talk.key\" returns the Quick Look handler,
+and elsewhere \"/tmp/report.pdf\" returns the first PDF converter
+installed."
+  (let ((extension (downcase (or (file-name-extension file) ""))))
+    (seq-find (lambda (handler)
+                (and (executable-find (map-elt handler :command))
+                     (or (member extension (map-elt handler :extensions))
+                         (when-let* ((supports (map-elt handler :supports))
+                                     ((not (file-remote-p file))))
+                           (funcall supports file)))))
+              agent-shell-markdown-document-preview-handlers)))
+
+(cl-defun agent-shell-markdown--document-preview-path (&key file handler image-cache-directory)
+  "Return a PNG in IMAGE-CACHE-DIRECTORY showing FILE's first page, or nil.
+
+FILE is a local document, rendered by HANDLER's `:save' (see
+`agent-shell-markdown-document-preview-handlers') the first time it is
+seen.  The PNG is named from the md5 of FILE and its modification time,
+so a re-render reuses it while an edited FILE is rendered afresh.  A
+FILE that fails to render isn't retried for the rest of the session.
+Returns nil when IMAGE-CACHE-DIRECTORY is nil, or rendering fails.
+
+For example, \"/tmp/report.pdf\" returns a path like
+\"IMAGE-CACHE-DIRECTORY/3f2a...9c.png\"."
+  (when-let* (((stringp image-cache-directory))
+              (modified (file-attribute-modification-time
+                         (ignore-errors (file-attributes file))))
+              (png (expand-file-name
+                    (format "%s.png" (md5 (format "document-preview|%s|%s" file modified)))
+                    image-cache-directory)))
+    (cond
+     ((file-exists-p png) png)
+     ((gethash png agent-shell-markdown--document-preview-failures) nil)
+     ((ignore-errors
+        (make-directory image-cache-directory t)
+        (and (funcall (map-elt handler :save) file png)
+             (file-exists-p png)))
+      png)
+     (t
+      ;; Don't leave a partial PNG behind to be taken for a finished one.
+      (ignore-errors (delete-file png))
+      (puthash png t agent-shell-markdown--document-preview-failures)
+      nil))))
+
+(cl-defun agent-shell-markdown--displayable-image-path (&key path image-cache-directory)
+  "Return a local image file that shows PATH inline, or nil.
+
+For an image Emacs supports, that is PATH itself, or a copy in
+IMAGE-CACHE-DIRECTORY when PATH is remote (see
+`agent-shell-markdown--local-image-path').  For a document one of
+`agent-shell-markdown-document-preview-handlers' takes, it is a PNG of
+its first page (see `agent-shell-markdown--document-preview-path').
+Returns nil for any other file, and on a non-graphical display.
+
+For example, \"/tmp/a.png\" returns \"/tmp/a.png\", whereas
+\"/tmp/report.pdf\" returns a path like
+\"IMAGE-CACHE-DIRECTORY/3f2a...9c.png\"."
+  (when (display-graphic-p)
+    (if (image-supported-file-p path)
+        (agent-shell-markdown--local-image-path
+         :path path
+         :image-cache-directory image-cache-directory)
+      (when-let* ((handler (agent-shell-markdown--document-preview-handler path))
+                  (local (agent-shell-markdown--local-image-path
+                          :path path
+                          :image-cache-directory image-cache-directory)))
+        (agent-shell-markdown--document-preview-path
+         :file local
+         :handler handler
+         :image-cache-directory image-cache-directory)))))
+
+(defun agent-shell-markdown--preview-open-action (path)
+  "Return a command opening PATH, shown inline as an image or document.
+
+Images and PDFs open in Emacs (see `agent-shell-markdown-visit-file'),
+whereas other documents, which Emacs can't usefully show, prompt to
+open with the operating system's default program (see
+`agent-shell-markdown--open-externally')."
+  (if (or (image-supported-file-p path)
+          (agent-shell-markdown--pdf-file-p path))
+      (lambda () (interactive)
+        (agent-shell-markdown-visit-file :file path))
+    (lambda () (interactive)
+      (agent-shell-markdown--open-externally path))))
+
 (cl-defun agent-shell-markdown--resolve-image-url (url &key image-cache-directory allow-bare-relative)
   "Resolve image URL to an absolute local file path, or nil.
 Handles http(s) URLs (downloaded into IMAGE-CACHE-DIRECTORY and cached via
 `agent-shell-markdown--fetch-remote-image'; not fetched when
 IMAGE-CACHE-DIRECTORY is nil), file:// URIs, absolute paths, and paths
 starting with `~/', `./', or `../'.
+
+A path on a remote host, such as over TRAMP, resolves only while a
+connection to that host is already open, as rendering must never open
+one.
 
 ALLOW-BARE-RELATIVE additionally accepts a path naming no directory at
 all, such as `logo.png', resolved against `default-directory'.  Off by
@@ -5722,21 +6689,73 @@ path."
                                                   url)))
                         url)))
                 (expanded (expand-file-name path))
-                ((file-exists-p expanded)))
+                ;; Rendering must never open a connection: one to an
+                ;; unreachable host signals, and one wanting a password
+                ;; blocks on a prompt mid-render.
+                ((or (not (file-remote-p expanded))
+                     (file-remote-p expanded nil t)))
+                ((ignore-errors (file-exists-p expanded))))
       expanded)))
 
-(defun agent-shell-markdown--image-max-width ()
-  "Return the maximum image width in pixels.
-Resolves `agent-shell-markdown-image-max-width' which may be an integer
-\(pixels) or a float between 0 and 1 (ratio of window body width)."
-  (if (floatp agent-shell-markdown-image-max-width)
+(defun agent-shell-markdown--max-width-pixels (max-width)
+  "Return MAX-WIDTH in pixels.
+MAX-WIDTH may be an integer (pixels) or a float between 0 and 1 (ratio
+of window body width), as `agent-shell-markdown-image-max-width' is.
+
+For example, 300 returns 300, and 0.4 returns 400 in a window 1000
+pixels wide."
+  (if (floatp max-width)
       ;; Prefer a window actually showing this buffer (any frame); only
       ;; guess with `frame-first-window' when none does.
       (let ((window (or (get-buffer-window (current-buffer) t)
                         (frame-first-window))))
-        (round (* agent-shell-markdown-image-max-width
-                  (window-body-width window t))))
-    agent-shell-markdown-image-max-width))
+        (round (* max-width (window-body-width window t))))
+    max-width))
+
+(defun agent-shell-markdown--image-max-width ()
+  "Return the maximum image width in pixels.
+Resolves `agent-shell-markdown-image-max-width' (see
+`agent-shell-markdown--max-width-pixels')."
+  (agent-shell-markdown--max-width-pixels agent-shell-markdown-image-max-width))
+
+(defun agent-shell-markdown--document-max-size ()
+  "Return the maximum document preview size in pixels.
+Resolves `agent-shell-markdown-document-max-size' (see
+`agent-shell-markdown--max-width-pixels')."
+  (agent-shell-markdown--max-width-pixels agent-shell-markdown-document-max-size))
+
+(defun agent-shell-markdown--setting-max-width (setting)
+  "Return the pixel width of the max-width SETTING an image follows.
+SETTING is `document' for a document preview following
+`agent-shell-markdown-document-max-size', and `default' for an image
+following `agent-shell-markdown-image-max-width'.
+
+For example, with those set to 200 and 0.4 in a window 1000 pixels
+wide, `document' returns 200 and `default' returns 400."
+  (if (eq setting 'document)
+      (agent-shell-markdown--document-max-size)
+    (agent-shell-markdown--image-max-width)))
+
+(defun agent-shell-markdown--boxed-image-p (position)
+  "Return non-nil when the image at POSITION is sized to fit a square.
+That's a document preview whose markup asks for no width of its own
+(see `agent-shell-markdown-document-max-size'), however it has been
+scaled since."
+  (and (get-text-property position 'agent-shell-markdown-image-document)
+       (not (map-elt (agent-shell-markdown--image-source-attributes position)
+                     :max-width))))
+
+(defun agent-shell-markdown--image-setting (position)
+  "Return the max-width setting the image at POSITION follows when unsized.
+That's `document' for a document preview (see
+`agent-shell-markdown-document-max-size') and `default' for any
+other image (see `agent-shell-markdown-image-max-width').
+
+For example, on a PDF's first page returns `document', and on a
+rendered `![logo](logo.png)' returns `default'."
+  (if (get-text-property position 'agent-shell-markdown-image-document)
+      'document
+    'default))
 
 (defun agent-shell-markdown--image-attribute-pixels (value dimension)
   "Resolve a Pandoc image-attribute VALUE to a pixel count for DIMENSION.

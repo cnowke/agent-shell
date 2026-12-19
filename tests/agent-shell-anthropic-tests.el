@@ -105,6 +105,28 @@
         (when (buffer-live-p test-buffer)
           (kill-buffer test-buffer))))))
 
+(ert-deftest agent-shell-anthropic-update-command-test ()
+  "Test Claude's update command reads its variable, naming it when unset."
+  (let ((update-command (map-elt (agent-shell-anthropic-make-claude-code-config)
+                                 :update-command))
+        (text-quoting-style 'grave))
+    (let ((agent-shell-anthropic-claude-acp-update-command '("bun" "add" "-g" "pkg")))
+      (should (equal (funcall update-command) '("bun" "add" "-g" "pkg"))))
+    (let ((agent-shell-anthropic-claude-acp-update-command nil))
+      (should (equal (cadr (should-error (funcall update-command) :type 'user-error))
+                     "Set `agent-shell-anthropic-claude-acp-update-command' to update Claude")))))
+
+(ert-deftest agent-shell-anthropic-notification-handler-test ()
+  "Test Claude's config handles `_auth/status_update' only."
+  (let ((handler (map-elt (agent-shell-anthropic-make-claude-code-config)
+                          :notification-handler)))
+    (should (funcall handler '((:acp-notification
+                                . ((method . "_auth/status_update"))))))
+    (should-not (funcall handler '((:acp-notification
+                                    . ((method . "auth/status_update"))))))
+    (should-not (funcall handler '((:acp-notification
+                                    . ((method . "session/update"))))))))
+
 (ert-deftest agent-shell-anthropic-default-model-id-function-test ()
   "Test that `agent-shell-anthropic-default-model-id' accepts a function."
   (let* ((config (agent-shell-anthropic-make-claude-code-config))
@@ -152,6 +174,32 @@
                                     :session-id "s1" :cwd "/tmp" :meta meta)
                                    '(:params _meta))
                    meta))))
+
+(ert-deftest agent-shell-anthropic-make-claude-client-deferred-environment-test ()
+  "Deferred environment values reach the client unresolved, then resolve."
+  (cl-letf (((symbol-function 'executable-find)
+             (lambda (_) "/usr/bin/claude-agent-acp")))
+    (let* ((calls 0)
+           (agent-shell-anthropic-authentication '(:api-key "test-key"))
+           (agent-shell-anthropic-claude-acp-command '("claude-agent-acp"))
+           (agent-shell-anthropic-claude-environment
+            (agent-shell-make-environment-variables
+             "PLAIN" "value"
+             "SECRET" (lambda () (setq calls (1+ calls)) "s3cret")))
+           (test-buffer (get-buffer-create "*test-buffer*")))
+      (unwind-protect
+          (let ((client (agent-shell-anthropic-make-claude-client :buffer test-buffer)))
+            (should (= calls 0))
+            (should (assoc "SECRET" (seq-remove #'stringp
+                                                (map-elt client :environment-variables))))
+            (cl-letf (((symbol-function 'agent-shell--state)
+                       (lambda () (list (cons :client client)))))
+              (agent-shell--resolve-client-environment-variables))
+            (should (= calls 1))
+            (should (equal (map-elt client :environment-variables)
+                           '("ANTHROPIC_API_KEY=test-key" "PLAIN=value" "SECRET=s3cret"))))
+        (when (buffer-live-p test-buffer)
+          (kill-buffer test-buffer))))))
 
 (provide 'agent-shell-anthropic-tests)
 ;;; agent-shell-anthropic-tests.el ends here

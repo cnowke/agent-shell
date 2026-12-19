@@ -19,14 +19,14 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          repository: cnowke/shell-maker
-          ref: e5e5382d64c98efc8b66afe0b519a9b36cee52bc
+          repository: xenodium/shell-maker
+          ref: 6745635b4f5e62c3fe07a0f09b8dd4d92b79839d
           path: shell-maker
 
       - uses: actions/checkout@v4
         with:
           repository: xenodium/acp.el
-          ref: 2959da5fa8657da17a78ac6ceef303a50e3e69de
+          ref: d88257acea098a4777366a42c177a27f0b2ca103
           path: acp
 
       - uses: purcell/setup-emacs@master

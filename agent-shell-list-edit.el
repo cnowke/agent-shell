@@ -21,8 +21,8 @@
 ;;; Commentary:
 ;;
 ;; A small minor mode for editing markdown-style bullet and numbered
-;; lists.  RET continues the current item (or breaks out when the item
-;; is empty), TAB indents, and `<backtab>' de-indents.
+;; lists.  Typing a newline continues the current item (or breaks out
+;; when the item is empty), TAB indents, and `<backtab>' de-indents.
 ;;
 ;; Report issues at https://github.com/xenodium/agent-shell/issues
 ;;
@@ -84,31 +84,37 @@ And \"1. step\" returns:
         (:marker . ,(match-string-no-properties 2))
         (:content . ,(match-string-no-properties 3)))))))
 
-(defun agent-shell-list-edit-newline ()
-  "Insert a newline, continuing the current list item if applicable.
+(defun agent-shell-list-edit-continue-item ()
+  "Continue the list item on the line above point, just after a newline.
 
-On an empty list item, remove the whole prefix (indent + marker) and
-break out of the list."
-  (interactive)
-  (let ((item (agent-shell-list-edit--at-item)))
-    (cond
-     ((and item (string-empty-p (string-trim (map-elt item :content))))
-      (beginning-of-line)
-      (delete-region (point) (line-end-position))
-      (newline))
-     (item
-      (newline)
-      (pcase (map-elt item :type)
-        ('bullet
-         (insert (map-elt item :indent)
-                 (map-elt item :marker)
-                 " "))
-        ('numbered
-         (insert (map-elt item :indent)
-                 (number-to-string
-                  (1+ (string-to-number (map-elt item :marker))))
-                 ". "))))
-     (t (newline)))))
+Inserts the item's next marker at point.  When the item above is
+empty, removes its marker instead, ending the list.  Does nothing
+when the line above is not a list item.
+
+For example, with point after \"- first\\n\" inserts \"- \", after
+\"1. step\\n\" inserts \"2. \", and \"- \\n\" becomes \"\\n\"."
+  (when-let* ((item (save-excursion
+                      (forward-line -1)
+                      (agent-shell-list-edit--at-item))))
+    (if (string-empty-p (string-trim (map-elt item :content)))
+        (delete-region (line-beginning-position 0) (line-end-position 0))
+      (insert (map-elt item :indent)
+              (pcase (map-elt item :type)
+                ('bullet (concat (map-elt item :marker) " "))
+                ('numbered (format "%d. " (1+ (string-to-number
+                                               (map-elt item :marker))))))))))
+
+(defun agent-shell-list-edit--continue-on-newline ()
+  "Continue the list item above point once a newline is typed.
+
+For `post-self-insert-hook', which `newline' runs, so \\`RET', \\`C-j'
+or any other key inserting a newline continues the list.  Pasted or
+programmatic text is left alone.
+
+For example, typing a newline after \"- first\" leaves \"- first\\n- \"
+\(see `agent-shell-list-edit-continue-item')."
+  (when (eq last-command-event ?\n)
+    (agent-shell-list-edit-continue-item)))
 
 (defun agent-shell-list-edit-indent-line ()
   "Indent the current list item.
@@ -116,6 +122,7 @@ break out of the list."
 Adds `agent-shell-list-edit--indent-step' spaces at the start of the
 line.  When point is not on a list item, falls back to
 `indent-for-tab-command'."
+  (declare (modes agent-shell-list-edit-mode))
   (interactive)
   (if (agent-shell-list-edit--at-item)
       (save-excursion
@@ -128,6 +135,7 @@ line.  When point is not on a list item, falls back to
 
 Removes `agent-shell-list-edit--indent-step' spaces from the start of
 the line.  When point is not on an indented list item, does nothing."
+  (declare (modes agent-shell-list-edit-mode))
   (interactive)
   (when-let* ((indent (map-elt (agent-shell-list-edit--at-item) :indent))
               ((>= (length indent) agent-shell-list-edit--indent-step)))
@@ -137,7 +145,6 @@ the line.  When point is not on an indented list item, does nothing."
 
 (defvar agent-shell-list-edit-mode-map
   (let ((map (make-sparse-keymap)))
-    (define-key map (kbd "RET") #'agent-shell-list-edit-newline)
     (define-key map (kbd "TAB") #'agent-shell-list-edit-indent-line)
     (define-key map (kbd "<backtab>") #'agent-shell-list-edit-dedent-line)
     map)
@@ -147,11 +154,17 @@ the line.  When point is not on an indented list item, does nothing."
   "Minor mode for editing markdown-style lists.
 
 Continues bullet (\"- \", \"* \", \"+ \") and numbered (\"1. \") items
-on RET.  Pressing RET on an empty list item removes the marker and
-breaks out of the list.  TAB and \\`<backtab>' indent and de-indent
-the current item."
+when a newline is typed, by \\`RET', \\`C-j' or any other key.  Typing a
+newline on an empty list item removes the marker and breaks out of the
+list.  TAB and \\`<backtab>' indent and de-indent the current item."
   :lighter " ListEdit"
-  :keymap agent-shell-list-edit-mode-map)
+  :interactive (agent-shell-viewport-edit-mode)
+  :keymap agent-shell-list-edit-mode-map
+  (if agent-shell-list-edit-mode
+      (add-hook 'post-self-insert-hook
+                #'agent-shell-list-edit--continue-on-newline nil t)
+    (remove-hook 'post-self-insert-hook
+                 #'agent-shell-list-edit--continue-on-newline t)))
 
 (provide 'agent-shell-list-edit)
 

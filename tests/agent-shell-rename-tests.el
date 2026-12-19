@@ -80,6 +80,22 @@
     (should (eq #'agent-shell-submit-override
                 (agent-shell-rename-acceptance--binding init-file)))))
 
+(ert-deftest agent-shell-rename-tooling-use-package-binding-test ()
+  "Read the Agent Shell map in `use-package' without evaluating other forms."
+  (agent-shell-rename-tests--with-init
+      "(error \"Do not evaluate the init file\")
+(use-package agent-shell
+  :bind (:map agent-shell-mode-map
+         (\"C-<return>\" . agent-shell-rename-tests--init-steer)
+         :map other-mode-map
+         (\"C-<return>\" . ignore))
+  :config
+  (defun agent-shell-rename-tests--init-steer () (interactive)))\n"
+    (unwind-protect
+        (should (eq #'agent-shell-rename-tests--init-steer
+                    (agent-shell-rename-acceptance--binding init-file)))
+      (fmakunbound 'agent-shell-rename-tests--init-steer))))
+
 (ert-deftest agent-shell-rename-tooling-rejects-unusable-binding-test ()
   "Reject ambiguous, removed, undefined, and malformed command bindings."
   (dolist (contents
@@ -87,7 +103,9 @@
 (define-key agent-shell-mode-map (kbd \"C-<return>\") #'agent-shell-submit-override)\n"
              "(define-key agent-shell-mode-map (kbd \"C-<return>\") #'agent-shell-submit-override t)\n"
              "(define-key agent-shell-mode-map (kbd \"C-<return>\") #'undefined-agent-shell-rename-test-command)\n"
-             "(define-key agent-shell-mode-map (kbd \"C-<return>\") (function agent-shell-submit-override extra))\n"))
+             "(define-key agent-shell-mode-map (kbd \"C-<return>\") (function agent-shell-submit-override extra))\n"
+             "(use-package agent-shell :bind (:map agent-shell-mode-map (\"C-<return>\" . ignore)))
+(define-key agent-shell-mode-map (kbd \"C-<return>\") #'agent-shell-submit-override)\n"))
     (agent-shell-rename-tests--with-init contents
       (should-error (agent-shell-rename-acceptance--binding init-file)))))
 
@@ -142,32 +160,28 @@ Use START-FUNCTION to select the shell startup function."
     (should-not (agent-shell-rename-runtime--from-p
                  'agent-shell-submit agent-shell-rename-runtime--root))))
 
-(ert-deftest agent-shell-rename-tooling-runtime-leaves-stale-shell-untouched-test ()
-  "The diagnostic reports a stale name without repairing or creating buffers."
+(ert-deftest agent-shell-rename-tooling-runtime-leaves-renamed-shell-untouched-test ()
+  "The diagnostic reports a renamed shell without changing or creating buffers."
   (agent-shell-rename-tests--with-shells 1
     (with-current-buffer (car agent-shell-rename-tests--shells)
       (let ((original-name (buffer-name)))
-        (remove-hook 'buffer-list-update-hook #'shell-maker--sync-buffer-name t)
         (rename-buffer " *diagnose-stale-rename*" t)
         (let ((name (buffer-name))
               (text (buffer-string))
               (tick (buffer-chars-modified-tick))
               (position (point))
               (state agent-shell--state)
-              (stored-name shell-maker--buffer-name-override)
               (hooks (copy-sequence buffer-list-update-hook))
               (process (get-buffer-process (current-buffer))))
           (should-not (get-buffer original-name))
           (let ((report (agent-shell-rename-runtime-report)))
-            (should (string-match-p "Name synchronized: no" report))
-            (should (string-match-p "Rename hook installed: no" report))
+            (should (string-match-p "Name synchronized: yes" report))
             (should (string-match-p "Process live: yes" report)))
           (should (equal name (buffer-name)))
           (should (equal text (buffer-string)))
           (should (= tick (buffer-chars-modified-tick)))
           (should (= position (point)))
           (should (eq state agent-shell--state))
-          (should (equal stored-name shell-maker--buffer-name-override))
           (should (equal hooks buffer-list-update-hook))
           (should (eq process (get-buffer-process (current-buffer))))
           (should-not (get-buffer original-name)))))))
@@ -232,7 +246,6 @@ When RENAME-AFTER-SUBMIT is non-nil, rename while the reply is pending."
 
 (ert-deftest agent-shell-rename-raw-steering-test ()
   "Steering survives raw renames when shell-maker supports them."
-  (skip-unless (fboundp 'shell-maker--sync-buffer-name))
   (dolist (rename-after-submit '(nil t))
     (ert-info ((format "Rename after submission: %s" rename-after-submit))
       (agent-shell-rename-tests--steer
@@ -361,7 +374,6 @@ Use COMMAND to submit, defaulting to `agent-shell-submit'."
 
 (ert-deftest agent-shell-rename-acceptance-submit-stream-test ()
   "Submission, streaming, and another turn survive idle and busy renames."
-  (skip-unless (fboundp 'shell-maker--sync-buffer-name))
   (agent-shell-rename-tests--with-shells 0
     (with-current-buffer (agent-shell-rename-tests--client-shell
                           (lambda () (agent-shell-rename-tests--traffic nil)))
@@ -387,7 +399,6 @@ Use COMMAND to submit, defaulting to `agent-shell-submit'."
 
 (ert-deftest agent-shell-rename-acceptance-steering-test ()
   "C-<return> steers correctly before and across an in-flight rename."
-  (skip-unless (fboundp 'shell-maker--sync-buffer-name))
   (dolist (rename-after-submit '(nil t))
     (ert-info ((format "Rename after steering submission: %s" rename-after-submit))
       (let ((agent-shell-mode-map (copy-keymap agent-shell-mode-map)))
@@ -428,7 +439,6 @@ Use COMMAND to submit, defaulting to `agent-shell-submit'."
 
 (ert-deftest agent-shell-rename-acceptance-viewport-test ()
   "Renamed viewports retain drafts and queue into their associated shell."
-  (skip-unless (fboundp 'shell-maker--sync-buffer-name))
   (agent-shell-rename-tests--with-shells 0
     (let* ((shell (agent-shell-rename-tests--client-shell
                    (lambda () (agent-shell-rename-tests--traffic nil))))
@@ -462,7 +472,6 @@ Use COMMAND to submit, defaulting to `agent-shell-submit'."
 
 (ert-deftest agent-shell-rename-acceptance-interrupt-test ()
   "Interrupting a renamed shell finishes the turn and permits another."
-  (skip-unless (fboundp 'shell-maker--sync-buffer-name))
   (agent-shell-rename-tests--with-shells 0
     (with-current-buffer (agent-shell-rename-tests--client-shell
                           (lambda () (agent-shell-rename-tests--traffic 'cancel)))
@@ -497,7 +506,7 @@ Use COMMAND to submit, defaulting to `agent-shell-submit'."
           (should (buffer-live-p replacement))
           (should-not (buffer-live-p shell))
           (should-not (buffer-live-p viewport))
-          (should-not (process-live-p process))
+          (agent-shell-rename-tests--wait (lambda () (not (process-live-p process))))
           (should-not (process-live-p (map-elt client :process)))
           (agent-shell-rename-tests--wait
            (lambda () (map-elt (buffer-local-value 'agent-shell--state replacement) :init-finished)))
@@ -532,7 +541,7 @@ Use COMMAND to submit, defaulting to `agent-shell-submit'."
             (with-current-buffer unrelated (insert "keep this content")))
           (should-not (buffer-live-p shell))
           (should-not (buffer-live-p viewport))
-          (should-not (process-live-p process))
+          (agent-shell-rename-tests--wait (lambda () (not (process-live-p process))))
           (should (buffer-live-p unrelated))
           (should (equal "keep this content"
                          (with-current-buffer unrelated (buffer-string)))))
@@ -586,7 +595,6 @@ Use COMMAND to submit, defaulting to `agent-shell-submit'."
 
 (ert-deftest agent-shell-rename-viewport-observers-see-current-process-test ()
   "Viewport rename observers find the same process with shell-maker support."
-  (skip-unless (fboundp 'shell-maker--sync-buffer-name))
   (agent-shell-rename-tests--with-shells 1
     (let* ((shell (car agent-shell-rename-tests--shells))
            (viewport (agent-shell-viewport--buffer :shell-buffer shell))
@@ -619,7 +627,9 @@ Use COMMAND to submit, defaulting to `agent-shell-submit'."
       (unwind-protect
           (progn
             (with-current-buffer viewport (insert "preserve draft"))
-            (cl-letf (((symbol-function 'agent-shell--handle) #'ignore))
+            (cl-letf (((symbol-function 'agent-shell--handle) #'ignore)
+                      ((symbol-function 'shell-maker-start-v2)
+                       (lambda (&rest _) shell)))
               (should (eq shell (agent-shell--start :config config
                                                     :session-strategy 'new :no-focus t))))
             (should (eq viewport (agent-shell-viewport--buffer :shell-buffer shell)))
@@ -640,7 +650,9 @@ Use COMMAND to submit, defaulting to `agent-shell-submit'."
       (unwind-protect
           (progn
             (map-put! config :client-maker (lambda (_buffer) nil))
-            (should-error (agent-shell--start :config config :session-strategy 'new :no-focus t))
+            (cl-letf (((symbol-function 'shell-maker-start-v2)
+                       (lambda (&rest _) shell)))
+              (should-error (agent-shell--start :config config :session-strategy 'new :no-focus t)))
             (should-not (buffer-live-p shell))
             (should-not (buffer-live-p viewport))
             (accept-process-output process 1)
@@ -699,6 +711,68 @@ Use COMMAND to submit, defaulting to `agent-shell-submit'."
                                     :shell-buffer shell :existing-only t)))))
         (kill-buffer occupied)))))
 
+(ert-deftest agent-shell-rename-viewport-collision-keeps-unrelated-content-test ()
+  "Opening a renamed shell's viewport never replaces a colliding buffer."
+  (agent-shell-rename-tests--with-shells 1
+    (let* ((shell (car agent-shell-rename-tests--shells))
+           (viewport (agent-shell-viewport--buffer :shell-buffer shell))
+           (occupied (generate-new-buffer " *collision-target* [viewport]")))
+      (unwind-protect
+          (progn
+            (with-current-buffer viewport (insert "preserved draft"))
+            (with-current-buffer occupied (insert "unrelated contents"))
+            (shell-maker-set-buffer-name shell " *collision-target*")
+            (should (eq viewport (agent-shell-viewport--buffer :shell-buffer shell)))
+            (should (eq shell (agent-shell-viewport--shell-buffer viewport)))
+            (cl-letf (((symbol-function 'agent-shell--context) (lambda (&rest _) ""))
+                      ((symbol-function 'agent-shell--display-buffer) #'ignore))
+              (with-current-buffer shell
+                (agent-shell-viewport--show-buffer :shell-buffer shell :edit t)))
+            (should (equal "preserved draft" (with-current-buffer viewport (buffer-string))))
+            (should (equal "unrelated contents" (with-current-buffer occupied (buffer-string))))
+            (kill-buffer shell)
+            (should-not (buffer-live-p viewport))
+            (should (buffer-live-p occupied))
+            (should (equal "unrelated contents" (with-current-buffer occupied (buffer-string)))))
+        (kill-buffer occupied)))))
+
+(ert-deftest agent-shell-rename-generated-name-keeps-viewport-test ()
+  "A generated shell name updates its viewport without becoming fixed."
+  (let* ((status 'ready)
+         (agent-shell-buffer-name-format
+          (lambda (_agent _project) (format " *status-%s*" status))))
+    (agent-shell-rename-tests--with-shells 1
+      (let* ((shell (car agent-shell-rename-tests--shells))
+             (viewport (agent-shell-viewport--buffer :shell-buffer shell)))
+        (setq status 'busy)
+        (with-current-buffer shell (agent-shell--refresh-buffer-name))
+        (should (equal " *status-busy*" (buffer-name shell)))
+        (should (equal " *status-busy* [viewport]" (buffer-name viewport)))
+        (should (eq shell (agent-shell-viewport--shell-buffer viewport)))
+        (should-not (eq 'fixed (buffer-local-value 'agent-shell-buffer-name-format shell)))))))
+
+(ert-deftest agent-shell-rename-observer-can-rename-another-viewport-test ()
+  "A viewport observer can rename a second pair while the first pair follows."
+  (agent-shell-rename-tests--with-shells 2
+    (let* ((first (car agent-shell-rename-tests--shells))
+           (second (cadr agent-shell-rename-tests--shells))
+           (first-view (agent-shell-viewport--buffer :shell-buffer first))
+           (second-view (agent-shell-viewport--buffer :shell-buffer second))
+           (observed nil))
+      (with-current-buffer first-view
+        (add-hook 'buffer-list-update-hook
+                  (lambda ()
+                    (unless observed
+                      (setq observed t)
+                      (with-current-buffer second-view
+                        (rename-buffer " *second-renamed*" t))))
+                  nil t))
+      (with-current-buffer first (rename-buffer " *first-renamed*" t))
+      (should observed)
+      (should (equal " *second-renamed*" (buffer-name second)))
+      (should (eq second (agent-shell-viewport--shell-buffer second-view)))
+      (should (eq first (agent-shell-viewport--shell-buffer first-view))))))
+
 (ert-deftest agent-shell-rename-collisions-and-repetition-test ()
   "Collisions and repeated renames preserve both processes and drafts."
   (agent-shell-rename-tests--with-shells 2
@@ -716,7 +790,7 @@ Use COMMAND to submit, defaulting to `agent-shell-submit'."
               (dolist (shell (list first second))
                 (shell-maker-set-buffer-name shell " *collision*")
                 (with-current-buffer shell
-                  (should (equal (buffer-name) shell-maker--buffer-name-override))
+                  (should (equal (buffer-name) (shell-maker-buffer-name shell-maker--config)))
                   (should (process-live-p (shell-maker--process))))))
             (should (eq process (get-buffer-process first)))
             (should (eq first (agent-shell-viewport--shell-buffer first-view)))
@@ -856,7 +930,11 @@ Use COMMAND to submit, defaulting to `agent-shell-submit'."
           (cl-letf (((symbol-function 'agent-shell--start)
                      (lambda (&rest arguments)
                        (setq requested-session (plist-get arguments :session-id))
-                       (setq replacement (agent-shell-rename-tests--shell start-function))))
+                       (setq replacement
+                             (cl-letf (((symbol-function 'agent-shell--handle) #'ignore))
+                               (apply start-function arguments)))
+                       (push replacement agent-shell-rename-tests--shells)
+                       replacement))
                     ((symbol-function 'agent-shell--display-buffer) #'ignore))
             (funcall operation)))
         (should-not (buffer-live-p shell))

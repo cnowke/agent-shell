@@ -64,15 +64,12 @@
         (format "Shell: %s
 Stored shell name: %s
 Name synchronized: %s
-Rename hook installed: %s
 State owns this buffer: %s
 Viewport owns this shell: %s
 Process live: %s
 "
                 (buffer-name) stored-name
                 (if (equal stored-name (buffer-name)) "yes" "no")
-                (if (memq 'shell-maker--sync-buffer-name
-                          (buffer-local-value 'buffer-list-update-hook shell)) "yes" "no")
                 (if (eq shell (map-elt state :buffer)) "yes" "no")
                 (if (buffer-live-p viewport)
                     (if (and (local-variable-p 'agent-shell-viewport--shell-buffer viewport)

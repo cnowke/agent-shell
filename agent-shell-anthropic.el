@@ -116,6 +116,28 @@ The first element is the command name, and the rest are command parameters."
   :type '(repeat string)
   :group 'agent-shell)
 
+(defcustom agent-shell-anthropic-claude-acp-update-command
+  '("sh" "-c" "set -e
+echo \"claude-agent-acp version: $(claude-agent-acp --version)\"
+npm install -g @agentclientprotocol/claude-agent-acp@latest
+echo \"claude-agent-acp version: $(claude-agent-acp --version)\"
+if command -v claude >/dev/null; then
+  echo \"claude version: $(claude --version)\"
+  claude update
+  echo \"claude version: $(claude --version)\"
+fi")
+  "Command and parameters to update the Anthropic Claude client.
+
+Run by `agent-shell-update-agent'.  The first element is the command
+name, and the rest are command parameters.
+
+The default script updates the client, then the standalone Claude Code
+CLI when installed, printing their versions around each update.  The client
+runs the CLI it bundles (unless CLAUDE_CODE_EXECUTABLE points it at
+another), but the standalone one is commonly used to sign in."
+  :type '(repeat string)
+  :group 'agent-shell)
+
 (defcustom agent-shell-anthropic-claude-environment
   nil
   "Environment variables for the Anthropic Claude client.
@@ -123,14 +145,29 @@ The first element is the command name, and the rest are command parameters."
 This should be a list of environment variables to be used when
 starting the Claude client process.
 
+A value given as a function is resolved each time the agent starts,
+rather than when this variable is set.  See
+`agent-shell-make-environment-variables'.
+
 Example usage to set a custom Anthropic API base URL:
 
   (setq agent-shell-anthropic-claude-environment
         (`agent-shell-make-environment-variables'
          \"ANTHROPIC_BASE_URL\" \"https://api.moonshot.cn/anthropic/\"
          \"ANTHROPIC_MODEL\" \"moonshot-v1-auto\"))"
-  :type '(repeat string)
+  :type '(repeat (choice (string :tag "NAME=VALUE")
+                         (cons :tag "Resolved at agent start"
+                               (string :tag "Name")
+                               (function :tag "Value function"))))
   :group 'agent-shell)
+
+(defun agent-shell-anthropic--notification-handler (args)
+  "Return non-nil when the notification in ARGS needs no handling.
+
+`_auth/status_update' is Claude's extension predating ACP's
+`auth/status_update', which the agent sends alongside it."
+  (equal (map-nested-elt args '(:acp-notification method))
+         "_auth/status_update"))
 
 (defun agent-shell-anthropic-make-claude-code-config ()
   "Create a Claude Agent configuration.
@@ -159,7 +196,11 @@ Returns an agent configuration alist using `agent-shell-make-agent-config'."
                         . ((thinking
                             . ((type . "adaptive")
                                (display . "summarized"))))))))
-   :install-instructions "See https://github.com/agentclientprotocol/claude-agent-acp for installation."))
+   :notification-handler #'agent-shell-anthropic--notification-handler
+   :install-instructions "See https://github.com/agentclientprotocol/claude-agent-acp for installation."
+   :update-command (lambda ()
+                     (or agent-shell-anthropic-claude-acp-update-command
+                         (user-error "Set `agent-shell-anthropic-claude-acp-update-command' to update Claude")))))
 
 (defun agent-shell-anthropic-start-claude-code ()
   "Start an interactive Claude Agent shell."

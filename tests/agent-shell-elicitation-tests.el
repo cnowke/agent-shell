@@ -48,8 +48,7 @@ pushed, newest first."
   (declare (indent 1) (debug t))
   (let ((bodies (or bodies-var (gensym "bodies"))))
     `(with-temp-buffer
-       (let ((agent-shell-elicitation--experimental-feature-enabled t)
-             (,state-var (agent-shell-elicitation-tests--state))
+       (let ((,state-var (agent-shell-elicitation-tests--state))
              (,sent-var nil)
              (,bodies nil))
          (cl-letf (((symbol-function 'agent-shell--state)
@@ -193,10 +192,14 @@ answered in the negative."
   "The schema Claude's `AskUserQuestion' bridge really sends, captured live.")
 
 (ert-deftest agent-shell-elicitation-folds-custom-answer-into-its-select-test ()
-  "A free-text companion renders as one more option of the question it answers.
+  "A free-text companion renders under the question it answers.
 
-Left as a field of its own, it renders as a second question and can be
-answered alongside the first in contradictory ways."
+It is a checkbox last among the options, set apart from the radio
+buttons by its marker, since a single-select's text is a note on the
+pick rather than one of the picks.  Not a field of its own, which would
+read as a second
+question, and without its own description, which explains the field as
+the agent laid it out rather than as rendered here."
   (let ((fields (agent-shell-elicitation--parse-schema
                  :requested-schema agent-shell-elicitation-tests--ask-schema)))
     (should (equal (map-elt (seq-first fields) :custom-key) "question_0_custom"))
@@ -208,39 +211,34 @@ answered alongside the first in contradictory ways."
      :acp-request (agent-shell-elicitation-tests--request
                    :id 5 :schema agent-shell-elicitation-tests--ask-schema))
     (let ((body (substring-no-properties (car bodies))))
-      ;; One question, one list, with the free-text answer among the options.
-      (should (string-match-p "Colour" body))
-      (should (string-match-p "( ) Red" body))
-      (should (string-match-p "( ) Other" body))
-      ;; Not also standing alone as a `Other: (empty)' text field.
-      (should-not (string-match-p "Other: (empty)" body)))))
+      ;; The message already asks it, so the short "Colour" label is left out.
+      (should (string-match-p "Pick one" body))
+      (should-not (string-match-p "Colour" body))
+      (should (string-match-p "( ) Blue\n +\\[ \\] Other\n" body))
+      (should-not (string-match-p "instead of choosing" body)))))
 
-(ert-deftest agent-shell-elicitation-option-and-custom-answer-replace-each-other-test ()
-  "Picking an option drops a typed answer, and typing one drops the pick.
+(ert-deftest agent-shell-elicitation-option-and-note-are-independent-test ()
+  "Picking an option and adding a note leave each other alone.
 
-They are alternatives, so exactly one of them is ever sent."
+The agent reads both: the pick is the answer and the text its note."
   (agent-shell-elicitation-tests--with-shell (state sent bodies)
     (agent-shell--on-request
      :state state
      :acp-request (agent-shell-elicitation-tests--request
                    :id 5 :schema agent-shell-elicitation-tests--ask-schema))
-    (cl-flet ((set-to (key value)
-                (agent-shell-elicitation--set-values
-                 state 5 (agent-shell-elicitation--clearing
-                          (agent-shell-elicitation--get state 5) key value))))
-      (set-to "question_0" "Red")
-      (should (equal (map-elt (agent-shell-elicitation--get state 5) :values)
-                     '(("question_0" . "Red"))))
-      (should (string-match-p "(\\*) Red" (substring-no-properties (car bodies))))
-      (set-to "question_0_custom" "teal, actually")
-      (should (equal (map-elt (agent-shell-elicitation--get state 5) :values)
-                     '(("question_0_custom" . "teal, actually"))))
+    (cl-flet ((value-of (key)
+                (map-nested-elt (agent-shell-elicitation--get state 5)
+                                (list :values key))))
+      (agent-shell-elicitation--set-value state 5 "question_0" "Red")
+      (agent-shell-elicitation--set-value state 5 "question_0_custom" "warm, please")
+      (should (equal (value-of "question_0") "Red"))
+      (should (equal (value-of "question_0_custom") "warm, please"))
       (let ((body (substring-no-properties (car bodies))))
-        (should (string-match-p "( ) Red" body))
-        (should (string-match-p "(\\*) Other: teal, actually" body)))
-      (set-to "question_0" "Blue")
-      (should (equal (map-elt (agent-shell-elicitation--get state 5) :values)
-                     '(("question_0" . "Blue")))))))
+        (should (string-match-p "(\\*) Red" body))
+        ;; The typed text follows the companion's own label.
+        (should (string-match-p "\\[x\\] Other: warm, please" body)))
+      (agent-shell-elicitation--set-value state 5 "question_0" "Blue")
+      (should (equal (value-of "question_0_custom") "warm, please")))))
 
 (defconst agent-shell-elicitation-tests--multi-ask-schema
   '((type . "object")
@@ -259,9 +257,8 @@ They are alternatives, so exactly one of them is ever sent."
 (ert-deftest agent-shell-elicitation-multi-select-keeps-ticks-and-typed-answer-test ()
   "Ticking boxes and typing your own answer coexist on a multi-select.
 
-Unlike a single-select, where the two are alternatives, here they are
-one answer: the user picked these and also wants to add that.  The
-companion folds in as one more checkbox rather than a field of its own."
+The user picked these and also wants to add that.  The companion folds
+in as one more checkbox among the others rather than a field of its own."
   (agent-shell-elicitation-tests--with-shell (state sent bodies)
     (agent-shell--on-request
      :state state
@@ -273,12 +270,8 @@ companion folds in as one more checkbox rather than a field of its own."
       ;; A checkbox, not a radio button, and not standing alone.
       (should (string-match-p "\\[ \\] Other" body))
       (should-not (string-match-p "Other: (empty)" body)))
-    (cl-flet ((set-to (key value)
-                (agent-shell-elicitation--set-values
-                 state 5 (agent-shell-elicitation--clearing
-                          (agent-shell-elicitation--get state 5) key value))))
-      (set-to "question_0" '("Red" "Blue"))
-      (set-to "question_0_custom" "teal"))
+    (agent-shell-elicitation--set-value state 5 "question_0" '("Red" "Blue"))
+    (agent-shell-elicitation--set-value state 5 "question_0_custom" "teal")
     ;; Neither cleared the other.
     (should (equal (map-nested-elt (agent-shell-elicitation--get state 5)
                                    '(:values "question_0"))
@@ -292,16 +285,13 @@ companion folds in as one more checkbox rather than a field of its own."
       (should (string-match-p "\\[x\\] Other: teal" body)))))
 
 (ert-deftest agent-shell-elicitation-multi-select-wire-encoding-test ()
-  "Ticks alone travel as an array; ticks plus typed text as one string.
+  "Ticks travel as an array, and typed text alongside under its own key.
 
-Sent as two fields the ticks are lost: an agent bridging its
-ask-the-user tool onto elicitation reads the companion first and
-returns early.  Verified against the Claude adapter, which reported back
-only the typed word when both were sent."
+The agent joins the two into one answer, so each goes out as it is."
   (dolist (case '(((("question_0" . ("Red" "Green")))
                    . ((question_0 . ["Red" "Green"])))
                   ((("question_0" . ("Red" "Blue")) ("question_0_custom" . "teal"))
-                   . ((question_0_custom . "Red, Blue, teal")))))
+                   . ((question_0 . ["Red" "Blue"]) (question_0_custom . "teal")))))
     (agent-shell-elicitation-tests--with-shell (state sent bodies)
       (agent-shell--on-request
        :state state
@@ -315,26 +305,30 @@ only the typed word when both were sent."
       (should (= 1 (seq-count (lambda (line) (string-match-p "Colours:" line))
                               (split-string (substring-no-properties (car bodies)) "\n")))))))
 
-(ert-deftest agent-shell-elicitation-sends-custom-answer-alone-test ()
-  "A typed answer goes out on its own, with no option alongside it.
+(ert-deftest agent-shell-elicitation-sends-pick-and-note-test ()
+  "A pick and a note each go out under their own key, or either alone.
 
-The agent reads the companion first and returns early, so the option it
-replaced must be absent rather than merely ignored."
-  (agent-shell-elicitation-tests--with-shell (state sent bodies)
-    (agent-shell--on-request
-     :state state
-     :acp-request (agent-shell-elicitation-tests--request
-                   :id 5 :schema agent-shell-elicitation-tests--ask-schema))
-    (agent-shell-elicitation--set-values
-     state 5 (agent-shell-elicitation--clearing
-              (agent-shell-elicitation--get state 5) "question_0_custom" "teal"))
-    (agent-shell-elicitation--submit :state state :id 5)
-    (should (equal (seq-first sent)
-                   '((:request-id . 5)
-                     (:result . ((action . "accept")
-                                 (content . ((question_0_custom . "teal"))))))))
-    ;; Settled, the answer reads under the question it answered, not "Other".
-    (should (string-match-p "Colour: teal" (substring-no-properties (car bodies))))))
+Settled, the answer reads under the question it answered, not \"Other\"."
+  (dolist (case '(((("question_0" . "Red") ("question_0_custom" . "warm"))
+                   ((question_0 . "Red") (question_0_custom . "warm"))
+                   "Colour: Red (note: warm)")
+                  ((("question_0") ("question_0_custom" . "teal"))
+                   ((question_0_custom . "teal"))
+                   "Colour: teal")))
+    (agent-shell-elicitation-tests--with-shell (state sent bodies)
+      (agent-shell--on-request
+       :state state
+       :acp-request (agent-shell-elicitation-tests--request
+                     :id 5 :schema agent-shell-elicitation-tests--ask-schema))
+      (dolist (pair (nth 0 case))
+        (agent-shell-elicitation--set-value state 5 (car pair) (cdr pair)))
+      (agent-shell-elicitation--submit :state state :id 5)
+      (should (equal (seq-first sent)
+                     `((:request-id . 5)
+                       (:result . ((action . "accept")
+                                   (content . ,(nth 1 case)))))))
+      (should (string-match-p (regexp-quote (nth 2 case))
+                              (substring-no-properties (car bodies)))))))
 
 (ert-deftest agent-shell-elicitation-custom-answer-satisfies-required-select-test ()
   "Typing your own answer answers a required question.
@@ -348,10 +342,10 @@ submit a form the user has in fact filled in."
                    :id 5
                    :schema (append agent-shell-elicitation-tests--ask-schema
                                    '((required . ["question_0"])))))
+    ;; Starts on its first option; emptied, it cannot be submitted.
+    (agent-shell-elicitation--set-value state 5 "question_0" nil)
     (should-error (agent-shell-elicitation--submit :state state :id 5) :type 'user-error)
-    (agent-shell-elicitation--set-values
-     state 5 (agent-shell-elicitation--clearing
-              (agent-shell-elicitation--get state 5) "question_0_custom" "teal"))
+    (agent-shell-elicitation--set-value state 5 "question_0_custom" "teal")
     (agent-shell-elicitation--submit :state state :id 5)
     (should (equal (map-nested-elt (seq-first sent) '(:result content))
                    '((question_0_custom . "teal"))))))
@@ -466,7 +460,7 @@ queue steers a prompt into a turn that is sitting on a question."
       (should (eq (agent-shell-status) 'blocked)))
     (let ((body (substring-no-properties (car bodies))))
       (should (string-match-p "Pick one" body))
-      (should (string-match-p "( ) Apple" body))
+      (should (string-match-p "(\\*) Apple" body))
       (should (string-match-p "( ) Banana" body))
       (should (string-match-p "Submit" body))
       (should (string-match-p "Decline" body)))
@@ -497,6 +491,34 @@ queue steers a prompt into a turn that is sitting on a question."
     (should (string-match-p "Answered" (substring-no-properties (car bodies))))
     (should (string-match-p "Apple" (substring-no-properties (car bodies))))
     (should-not (map-elt state :active-requests))))
+
+(ert-deftest agent-shell-elicitation-decline-button-interrupts-test ()
+  "Pressing Decline sends the decline, then interrupts the turn.
+
+As rejecting a permission does, so the agent stops rather than carrying
+on without knowing why."
+  (agent-shell-elicitation-tests--with-shell (state sent bodies)
+    (agent-shell--on-request
+     :state state
+     :acp-request (agent-shell-elicitation-tests--request
+                   :id 5 :schema '((type . "object")
+                                   (properties . ((note . ((type . "string"))))))))
+    (insert (car bodies))
+    (goto-char (point-min))
+    (goto-char (prop-match-beginning
+                (text-property-search-forward
+                 'agent-shell-elicitation-control 'decline
+                 (lambda (wanted control)
+                   (eq (map-elt control :action) wanted)))))
+    (let (interrupted)
+      (cl-letf (((symbol-function 'agent-shell-interrupt)
+                 (lambda (&rest args)
+                   ;; The decline must already be on its way.
+                   (should (equal (map-nested-elt (seq-first sent) '(:result action))
+                                  "decline"))
+                   (setq interrupted args))))
+        (agent-shell-elicitation-act))
+      (should (equal interrupted '(t))))))
 
 (ert-deftest agent-shell-elicitation-decline-sends-decline-test ()
   "Declining answers the request without any content."
@@ -556,19 +578,6 @@ sent; answering it would claim a capability we do not have."
     (should (equal (map-elt (seq-first sent) :request-id) 5))
     (should (equal (map-nested-elt (seq-first sent) '(:error code)) -32602))
     (should-not bodies)
-    (should-not (agent-shell-elicitation--get state 5))))
-
-(ert-deftest agent-shell-elicitation-disabled-answers-method-not-found-test ()
-  "With the feature off, a form request is a method we do not implement.
-
-The capability goes unadvertised, so this only happens if an agent asks
-anyway.  Answering keeps it from waiting on a form nobody will see."
-  (agent-shell-elicitation-tests--with-shell (state sent bodies)
-    (let ((agent-shell-elicitation--experimental-feature-enabled nil))
-      (agent-shell--on-request
-       :state state
-       :acp-request (agent-shell-elicitation-tests--request :id 5)))
-    (should (equal (map-nested-elt (seq-first sent) '(:error code)) -32601))
     (should-not (agent-shell-elicitation--get state 5))))
 
 (ert-deftest agent-shell-elicitation-submit-gate-test ()
@@ -669,17 +678,24 @@ so the question is on screen before the form is."
     (should (equal (map-elt (seq-first options) :preview) "mockup one\nmockup two"))
     (should-not (map-elt (seq-elt options 1) :preview))))
 
-(ert-deftest agent-shell-elicitation-preview-costs-no-extra-tab-stop-test ()
-  "An option with a preview is still one TAB stop, glyph and all.
+(ert-deftest agent-shell-elicitation-preview-shows-while-selected-test ()
+  "An option's preview shows while it is picked, and only then.
 
-The disclosure glyph acts but is not navigable, so walking the form
-stops once per option rather than twice for the ones offering a
-preview."
+The agent describes a preview as shown when its option is focused, and
+picking is how a form focuses one, so there is no toggle and no extra
+TAB stop.  It draws as a code block the way replies draw one, inset to
+sit under its option."
   (agent-shell-elicitation-tests--with-shell (state sent bodies)
     (agent-shell--on-request
      :state state
      :acp-request (agent-shell-elicitation-tests--request
                    :id 5 :schema agent-shell-elicitation-tests--preview-schema))
+    ;; The first option starts picked, so its preview shows.
+    (should (string-match-p "mockup one" (substring-no-properties (car bodies))))
+    (agent-shell-elicitation--set-value state 5 "q" "b")
+    (let ((body (substring-no-properties (car bodies))))
+      (should-not (string-match-p "mockup" body))
+      (should-not (string-match-p "snippet" body)))
     (with-temp-buffer
       (insert (car bodies))
       (goto-char (point-min))
@@ -687,51 +703,33 @@ preview."
         (while (agent-shell-elicitation-next-field)
           (push (map-elt (get-text-property (point) 'agent-shell-elicitation-control) :action)
                 stops))
-        ;; Two options and the two buttons; no stop for the glyph.
-        (should (equal (nreverse stops) '(select select submit decline)))))))
-
-(ert-deftest agent-shell-elicitation-preview-opens-and-closes-test ()
-  "The preview opens and closes, from the option as well as from its glyph.
-
-`end-of-line' lands after the glyph rather than on it, so requiring the
-glyph would mean stepping back a character first, and RET past the end
-of a line would stop meaning what it means elsewhere.
-
-Which previews are open is kept in the elicitation, not in the rendered
-text, so the shell buffer and the viewport cannot disagree about it."
-  (agent-shell-elicitation-tests--with-shell (state sent bodies)
-    (agent-shell--on-request
-     :state state
-     :acp-request (agent-shell-elicitation-tests--request
-                   :id 5 :schema agent-shell-elicitation-tests--preview-schema))
-    (should (string-match-p "Refactor first \u25b6" (substring-no-properties (car bodies))))
-    (should-not (string-match-p "mockup" (substring-no-properties (car bodies))))
-    (with-temp-buffer
-      (insert (car bodies))
-      (goto-char (point-min))
-      (should (agent-shell-elicitation-next-field))
-      ;; Point is on the option itself, not on the glyph.
-      (should (eq (map-elt (get-text-property (point) 'agent-shell-elicitation-control) :action)
-                  'select))
-      (should (eq agent-shell-elicitation-preview-map
-                  (get-text-property (point) 'keymap)))
-      (should (eq #'agent-shell-elicitation-toggle-preview (key-binding (kbd "?")))))
-    (agent-shell-elicitation--toggle-preview :state state :id 5 :key "q" :value "a")
-    (let ((body (substring-no-properties (car bodies))))
-      (should (string-match-p "Refactor first \u25bc" body))
-      (should (string-match-p "mockup one" body))
-      (should (string-match-p "mockup two" body)))
-    (agent-shell-elicitation--toggle-preview :state state :id 5 :key "q" :value "a")
-    (should (string-match-p "Refactor first \u25b6" (substring-no-properties (car bodies))))
+        (should (equal (nreverse stops) '(select select submit decline)))))
+    (agent-shell-elicitation--set-value state 5 "q" "a")
+    (let* ((text (car bodies))
+           (body (substring-no-properties text))
+           (at (string-search "mockup one" body)))
+      (should (string-match-p
+               ;; Blank lines around the panel, whose padding and label
+               ;; are inset by `line-prefix' rather than spaces.
+               "Clean up before adding\\.\n\n\nsnippet ⧉\n\nmockup one\nmockup two\n\n\n +( ) Add first"
+               body))
+      ;; Inset under the option's description, then the panel's gutter.
+      (should (equal (substring-no-properties (get-text-property at 'line-prefix text))
+                     "          "))
+      (should (eq (get-text-property at 'face text) 'agent-shell-markdown-source-block))
+      ;; The fragment the form lands in indents the panel further,
+      ;; rather than replacing its inset.
+      (let ((indented (agent-shell-ui--indent-text text "  ")))
+        (should (equal (substring-no-properties (get-text-property at 'line-prefix indented))
+                       "            "))))
+    (agent-shell-elicitation--set-value state 5 "q" "b")
     (should-not (string-match-p "mockup" (substring-no-properties (car bodies))))))
 
-(ert-deftest agent-shell-elicitation-preview-is-readable-without-opening-test ()
+(ert-deftest agent-shell-elicitation-preview-is-readable-without-picking-test ()
   "The preview is offered as `help-echo', so \\[display-local-help] reads it out.
 
-That needs no keybinding of our own, and works on the option itself
-rather than only on the glyph.  An option carrying no preview offers no
-help, keeps the plain control keymap so \\`?' stays free for whatever the
-buffer binds it to, and says so when asked to open one anyway."
+That lets an option's preview be read before picking it.  An option
+carrying no preview offers no help."
   (agent-shell-elicitation-tests--with-shell (state sent bodies)
     (agent-shell--on-request
      :state state
@@ -742,17 +740,13 @@ buffer binds it to, and says so when asked to open one anyway."
       (goto-char (point-min))
       (should (agent-shell-elicitation-next-field))
       (should (equal (get-text-property (point) 'help-echo) "mockup one\nmockup two"))
-      ;; The option without a preview offers no help, and does not take
-      ;; over `?' -- the viewport binds it to its help menu.
       (should (agent-shell-elicitation-next-field))
-      (should-not (get-text-property (point) 'help-echo))
-      (should (eq agent-shell-elicitation-map (get-text-property (point) 'keymap)))
-      (should-not (eq #'agent-shell-elicitation-toggle-preview (key-binding (kbd "?"))))
-      (cl-letf (((symbol-function 'agent-shell-elicitation--shell-buffer)
-                 (lambda () (current-buffer))))
-        (should-error (agent-shell-elicitation-toggle-preview) :type 'user-error)))
-    (should-not (map-elt (agent-shell-elicitation--get state 5) :previews))))
+      (should-not (get-text-property (point) 'help-echo)))))
 
+(ert-deftest agent-shell-elicitation-preview-fence-outlasts-backticks-test ()
+  "A preview that itself holds a fenced block renders whole."
+  (let ((block (agent-shell-elicitation--preview-block "```\ninner\n```" "    ")))
+    (should (string-match-p "```\ninner\n```" (substring-no-properties block)))))
 
 ;;; Tool calls behind a questionnaire
 
@@ -860,7 +854,7 @@ it, so removing the form would erase the only account of what was asked."
 ;;; Capability
 
 (ert-deftest agent-shell-elicitation-capability-advertises-form-only-test ()
-  "The handshake advertises `form' elicitation while the feature is enabled.
+  "The handshake advertises `form' elicitation.
 
 Unadvertised, a conforming agent never raises a form to begin with."
   (cl-flet ((elicitation ()
@@ -878,9 +872,7 @@ Unadvertised, a conforming agent never raises a form to begin with."
                        :shell-buffer (current-buffer)
                        :on-initiated #'ignore))))
                 (map-nested-elt sent '(:params clientCapabilities elicitation)))))
-    (let ((agent-shell-elicitation--experimental-feature-enabled t))
-      (should (equal (json-serialize (elicitation)) "{\"form\":{}}")))
-    (should-not (elicitation))))
+    (should (equal (json-serialize (elicitation)) "{\"form\":{}}"))))
 
 
 ;;; Keys and navigation
@@ -948,8 +940,7 @@ so a control whose action reaches no branch of
 The buffer is displayed rather than temporary: key dispatch goes
 through the selected window, so keys pressed at a buffer nobody is
 showing resolve against something else entirely."
-  (let ((agent-shell-elicitation--experimental-feature-enabled t)
-        (buffer (generate-new-buffer "*agent-shell-elicitation-keys-test*"))
+  (let ((buffer (generate-new-buffer "*agent-shell-elicitation-keys-test*"))
         (sent nil))
     (unwind-protect
         (progn
@@ -989,20 +980,34 @@ showing resolve against something else entirely."
                             (should match)
                             (goto-char (prop-match-beginning match)))
                           (execute-kbd-macro keys)))
-                ;; RET on an option picks it.
+                ;; The first option starts picked; RET on it clears it,
+                ;; and RET again picks it.
+                (should (equal (map-elt (agent-shell-elicitation--get state 5) :values)
+                               '(("question_0" . "Red"))))
+                (press-on 'select (kbd "RET"))
+                (should-not (map-elt (agent-shell-elicitation--get state 5) :values))
                 (press-on 'select (kbd "RET"))
                 (should (equal (map-elt (agent-shell-elicitation--get state 5) :values)
                                '(("question_0" . "Red"))))
-                ;; RET on the free-text answer opens the minibuffer; what
+                ;; RET on the unticked note opens the minibuffer; what
                 ;; follows in the macro is what gets typed into it.  The
-                ;; pick it replaces goes.
+                ;; pick stays.
+                (press-on 'custom (vconcat (kbd "RET") (string-to-vector "warm") (kbd "RET")))
+                (should (equal (map-nested-elt (agent-shell-elicitation--get state 5)
+                                               '(:values "question_0"))
+                               "Red"))
+                (should (equal (map-nested-elt (agent-shell-elicitation--get state 5)
+                                               '(:values "question_0_custom"))
+                               "warm"))
+                ;; RET on the ticked note drops it, with no minibuffer.
+                (press-on 'custom (kbd "RET"))
+                (should-not (map-nested-elt (agent-shell-elicitation--get state 5)
+                                            '(:values "question_0_custom")))
                 (press-on 'custom (vconcat (kbd "RET") (string-to-vector "teal") (kbd "RET")))
-                (should (equal (map-elt (agent-shell-elicitation--get state 5) :values)
-                               '(("question_0_custom" . "teal"))))
-                ;; RET on Submit sends exactly the typed answer.
+                ;; RET on Submit sends the pick and the note.
                 (press-on 'submit (kbd "RET"))
                 (should (equal (map-nested-elt (seq-first sent) '(:result content))
-                               '((question_0_custom . "teal"))))))))
+                               '((question_0 . "Red") (question_0_custom . "teal"))))))))
       (kill-buffer buffer))))
 
 (ert-deftest agent-shell-elicitation-keys-reach-controls-only-test ()
@@ -1043,12 +1048,11 @@ reads the whole option from its start."
     (should (agent-shell-elicitation-previous-field))
     (should-not (agent-shell-elicitation-previous-field))))
 
-(ert-deftest agent-shell-elicitation-jump-lands-at-the-top-of-the-form-test ()
-  "A form arriving puts point on its question, with the rest forward.
+(ert-deftest agent-shell-elicitation-jump-lands-on-the-first-control-test ()
+  "A form arriving puts point on its first control, ready to answer.
 
-Landing on a control would leave the question and the field headings
-above point, and those are not navigable, so TAB would never reach
-them and a keyboard user would have to walk back up by line."
+That is inside the first option's marker, where TAB would first stop.
+A form with nothing to answer lands on its buttons."
   (agent-shell-elicitation-tests--with-shell (state sent bodies)
     (agent-shell--on-request
      :state state
@@ -1061,37 +1065,79 @@ them and a keyboard user would have to walk back up by line."
                              (required . ["approach"]))))
     (with-temp-buffer
       (insert "earlier transcript content\n\n")
+      ;; An earlier form, so the jump has to pick the latest.
+      (insert (car bodies) "\n")
       (insert (car bodies))
-      (goto-char (point-max))
+      (goto-char (point-min))
       (should (agent-shell-elicitation-jump-to-latest-form))
       (should (equal (buffer-substring-no-properties
-                      (line-beginning-position) (line-end-position))
-                     "    Which approach should I take?"))
-      ;; Everything the form offers is forward of point.
-      (should (agent-shell-elicitation-next-field))
-      (should (equal (buffer-substring-no-properties
-                      (point) (line-end-position))
-                     "( ) Refactor first"))))
-
-  ;; With no message of its own, the form lands on its first heading
-  ;; instead -- a questionnaire whose question is already the tool
-  ;; call's title sends none.
+                      (1- (point)) (line-end-position))
+                     "(*) Refactor first"))
+      ;; In the latest form, past the earlier one.
+      (should (> (point) (+ (length "earlier transcript content\n\n")
+                            (length (car bodies)))))))
   (agent-shell-elicitation-tests--with-shell (state sent bodies)
     (agent-shell--on-request
      :state state
      :acp-request (agent-shell-elicitation-tests--request
-                   :id 6 :message nil
-                   :schema '((type . "object")
-                             (properties . ((approach . ((type . "string")
-                                                         (title . "Approach")
-                                                         (enum . ["Refactor first"]))))))))
+                   :id 6 :message "Nothing to fill in."
+                   :schema '((type . "object") (properties . nil))))
     (with-temp-buffer
       (insert (car bodies))
       (goto-char (point-max))
       (should (agent-shell-elicitation-jump-to-latest-form))
+      (should (eq (map-elt (get-text-property (point) 'agent-shell-elicitation-control)
+                           :action)
+                  'submit)))))
+
+(ert-deftest agent-shell-elicitation-answering-moves-to-the-next-prompt-test ()
+  "Answering a form moves point to the form still waiting, else the end.
+
+Settled forms carry no start mark, so they are never jumped back to."
+  (agent-shell-elicitation-tests--with-shell (state sent bodies)
+    (dolist (id '(5 6))
+      (agent-shell--on-request
+       :state state
+       :acp-request (agent-shell-elicitation-tests--request
+                     :id id :message "Which approach should I take?"
+                     :schema '((type . "object")
+                               (properties . ((approach . ((type . "string")
+                                                           (enum . ["Refactor first" "Add first"])))))))))
+    ;; Stand in for the rendering: form 5 waiting, followed by input.
+    (insert "earlier transcript content\n\n" (cadr bodies) "\n\nprompt> ")
+    (goto-char (point-max))
+    (agent-shell-elicitation--respond :state state :id 6 :action 'accept)
+    (should (equal (buffer-substring-no-properties
+                    (1- (point)) (line-end-position))
+                   "(*) Refactor first"))
+    (agent-shell-elicitation--respond :state state :id 5 :action 'accept)
+    ;; Form 5 re-rendered as answered: on screen, yet no longer a target.
+    (erase-buffer)
+    (insert "earlier transcript content\n\n" (car bodies) "\n\nprompt> ")
+    (goto-char (point-min))
+    (agent-shell--jump-to-latest-pending-prompt)
+    (should (eobp))))
+
+(ert-deftest agent-shell-elicitation-latest-pending-prompt-wins-test ()
+  "Between a pending permission and a pending form, the later one wins."
+  (agent-shell-elicitation-tests--with-shell (state sent bodies)
+    (agent-shell--on-request
+     :state state
+     :acp-request (agent-shell-elicitation-tests--request
+                   :id 5 :message "Which approach should I take?"
+                   :schema '((type . "object")
+                             (properties . ((approach . ((type . "string")
+                                                         (enum . ["Refactor first" "Add first"]))))))))
+    (let ((permission (propertize "[ Allow ]" 'agent-shell-permission-button t)))
+      (insert (car bodies) "\n\n" permission "\n")
+      (agent-shell--jump-to-latest-pending-prompt)
+      (should (looking-at-p (regexp-quote "[ Allow ]")))
+      (erase-buffer)
+      (insert permission "\n\n" (car bodies) "\n")
+      (agent-shell--jump-to-latest-pending-prompt)
       (should (equal (buffer-substring-no-properties
-                      (line-beginning-position) (line-end-position))
-                     "    Approach")))))
+                      (1- (point)) (line-end-position))
+                     "(*) Refactor first")))))
 
 (ert-deftest agent-shell-elicitation-goto-control-survives-rerender-test ()
   "Point returns to the control just acted on after the body is replaced.
@@ -1114,6 +1160,200 @@ so the same control still matches once its value has changed."
       ;; A control that is gone (a settled form) leaves point alone.
       (should-not (agent-shell-elicitation--goto-control
                    (map-insert control :value "gone"))))))
+
+(defconst agent-shell-elicitation-tests--unmarked-ask-schema
+  '((type . "object")
+    (properties
+     (question_0 (type . "string") (title . "Look")
+                 (description . "Which theme?")
+                 (oneOf . [((const . "Light") (title . "Light"))]))
+     (question_0_custom (type . "string") (title . "Other")
+                        (description . "Type your own."))
+     (question_1 (type . "array") (title . "Extras")
+                 (description . "Which features?")
+                 (items (anyOf . [((const . "Diffs") (title . "Diffs"))])))
+     (question_1_custom (type . "string") (title . "Other")
+                        (description . "Add your own."))))
+  "The shape claude-agent-acp sends clients other than JetBrains AIR.
+Its \"Other\" fields carry no `_meta' marker, only their `_custom' name.")
+
+(ert-deftest agent-shell-elicitation-folds-unmarked-custom-answer-by-name-test ()
+  "A `<key>_custom' field folds into the select `<key>' for an ask tool call.
+
+Only when the form bridges an ask-the-user tool call, whose naming that
+is: elsewhere a field merely ending in `_custom' stays a field."
+  (agent-shell-elicitation-tests--with-shell (state sent bodies)
+    (setf (alist-get :tool-calls state)
+          '(("toolu_1" . ((:raw-input . ((questions . [((question . "Which theme?"))])))))))
+    (agent-shell--on-request
+     :state state
+     :acp-request (agent-shell-elicitation-tests--request
+                   :id 5 :tool-call-id "toolu_1"
+                   :message "Please answer the following questions."
+                   :schema agent-shell-elicitation-tests--unmarked-ask-schema))
+    (let ((body (substring-no-properties (car bodies))))
+      (should (string-match-p "(\\*) Light\n +\\[ \\] Other\n" body))
+      (should (string-match-p "\\[ \\] Diffs\n +\\[ \\] Other\n" body))
+      (should-not (string-match-p "Type your own\\|Add your own\\|(empty)" body))))
+  ;; No ask tool call behind it: the fields stand as sent.
+  (agent-shell-elicitation-tests--with-shell (state sent bodies)
+    (agent-shell--on-request
+     :state state
+     :acp-request (agent-shell-elicitation-tests--request
+                   :id 6 :message "Please answer the following questions."
+                   :schema agent-shell-elicitation-tests--unmarked-ask-schema))
+    (should (string-match-p "Other: (empty)" (substring-no-properties (car bodies))))))
+
+(ert-deftest agent-shell-elicitation-picking-again-clears-the-pick-test ()
+  "RET on the option already picked clears it, leaving the question unanswered."
+  (let ((buffer (generate-new-buffer "*agent-shell-elicitation-clear-test*"))
+        (sent nil))
+    (unwind-protect
+        (progn
+          (switch-to-buffer buffer)
+          (let ((state (agent-shell-elicitation-tests--state)))
+            (setf (alist-get :buffer state) buffer)
+            (cl-letf (((symbol-function 'agent-shell--state)
+                       (lambda () state))
+                      ((symbol-function 'agent-shell--update-fragment)
+                       (lambda (&rest args)
+                         (let ((inhibit-read-only t))
+                           (erase-buffer)
+                           (insert (plist-get args :body)))))
+                      ((symbol-function 'agent-shell-viewport--buffer)
+                       (lambda (&rest _) nil))
+                      ((symbol-function 'agent-shell--append-transcript)
+                       (lambda (&rest _)))
+                      ((symbol-function 'acp-send-response)
+                       (lambda (&rest args) (push (plist-get args :response) sent))))
+              (agent-shell--on-request
+               :state state
+               :acp-request (agent-shell-elicitation-tests--request
+                             :id 5 :schema agent-shell-elicitation-tests--ask-schema))
+              ;; Starts on its first option, with point on it.
+              (should (equal (map-nested-elt (agent-shell-elicitation--get state 5)
+                                             '(:values "question_0"))
+                             "Red"))
+              (should (string-match-p "(\\*) Red" (buffer-string)))
+              (execute-kbd-macro (kbd "RET"))
+              (should-not (map-nested-elt (agent-shell-elicitation--get state 5)
+                                          '(:values "question_0")))
+              (should (string-match-p "( ) Red" (buffer-string)))
+              (agent-shell-elicitation--submit :state state :id 5)
+              (should-not (map-nested-elt (seq-first sent) '(:result content))))))
+      (kill-buffer buffer))))
+
+(ert-deftest agent-shell-elicitation-required-question-keeps-its-last-answer-test ()
+  "A required question's last answer cannot be cleared, only changed.
+
+Cleared, it could not be submitted, so it holds the way a radio button
+does.  That covers re-picking a single-select's option, unticking a
+multi-select's last box, and dropping the typed answer standing alone."
+  (agent-shell-elicitation-tests--with-shell (state sent bodies)
+    (agent-shell--on-request
+     :state state
+     :acp-request (agent-shell-elicitation-tests--request
+                   :id 5
+                   :schema (append agent-shell-elicitation-tests--ask-schema
+                                   '((required . ["question_0"])))))
+    (let ((elicitation (lambda () (agent-shell-elicitation--get state 5))))
+      ;; Starts on its first option; emptied, there is nothing to protect.
+      (agent-shell-elicitation--set-value state 5 "question_0" nil)
+      (should-not (agent-shell-elicitation--keep-required-answered
+                   (funcall elicitation) "question_0" nil))
+      (agent-shell-elicitation--set-value state 5 "question_0" "Red")
+      (should-error (agent-shell-elicitation--keep-required-answered
+                     (funcall elicitation) "question_0" nil)
+                    :type 'user-error)
+      (should (equal (agent-shell-elicitation--keep-required-answered
+                      (funcall elicitation) "question_0" "Blue")
+                     "Blue"))
+      ;; The typed answer can go while the pick still answers it.
+      (agent-shell-elicitation--set-value state 5 "question_0_custom" "warm")
+      (should-not (agent-shell-elicitation--keep-required-answered
+                   (funcall elicitation) "question_0_custom" nil))
+      ;; Standing alone, it cannot.
+      (agent-shell-elicitation--set-value state 5 "question_0" nil)
+      (should-error (agent-shell-elicitation--keep-required-answered
+                     (funcall elicitation) "question_0_custom" nil)
+                    :type 'user-error)))
+  (agent-shell-elicitation-tests--with-shell (state sent bodies)
+    (agent-shell--on-request
+     :state state
+     :acp-request (agent-shell-elicitation-tests--request
+                   :id 6
+                   :schema (append agent-shell-elicitation-tests--multi-ask-schema
+                                   '((required . ["question_0"])))))
+    (agent-shell-elicitation--set-value state 6 "question_0" '("Red"))
+    (should-error (agent-shell-elicitation--keep-required-answered
+                   (agent-shell-elicitation--get state 6) "question_0" nil)
+                  :type 'user-error)
+    (agent-shell-elicitation--set-value state 6 "question_0" '("Red" "Blue"))
+    (should (equal (agent-shell-elicitation--keep-required-answered
+                    (agent-shell-elicitation--get state 6) "question_0" '("Blue"))
+                   '("Blue")))))
+
+(ert-deftest agent-shell-elicitation-goto-control-lands-inside-marker-test ()
+  "Point returns inside an option's marker, where TAB put it, on re-render."
+  (with-temp-buffer
+    (insert "preamble\n")
+    (insert (agent-shell-elicitation--make-control
+             :text "(*) b" :id 1 :key "pick" :value "b" :action 'select
+             :navigable 1))
+    (goto-char (point-min))
+    (should (agent-shell-elicitation--goto-control
+             (list (cons :id 1) (cons :key "pick")
+                   (cons :value "b") (cons :action 'select))))
+    (should (equal (char-after) ?*))
+    (goto-char (point-min))
+    (should (agent-shell-elicitation-next-field))
+    (should (equal (char-after) ?*))))
+
+(ert-deftest agent-shell-elicitation-numbers-questions-and-hangs-options-test ()
+  "Several questions render numbered, each with its options hanging under it.
+
+The question is the field's description and the title only a short
+label, so the label is left out.  A blank line parts each question
+from its options, wrapped lines hang under their own text, and the
+form carries no title of its own."
+  (agent-shell-elicitation-tests--with-shell (state sent bodies)
+    (agent-shell--on-request
+     :state state
+     :acp-request (agent-shell-elicitation-tests--request
+                   :id 5 :message "Please answer the following questions."
+                   :schema '((type . "object")
+                             (properties
+                              (question_0 (type . "string") (title . "Look")
+                                          (description . "Which theme?")
+                                          (oneOf . [((const . "Light") (title . "Light")
+                                                     (description . "Bright."))]))
+                              ;; A plain text field between the questions.
+                              ;; It is not a select, so it takes no number.
+                              (notes (type . "string") (title . "Notes")
+                                     (description . "Anything else."))
+                              (question_1 (type . "array") (title . "Extras")
+                                          (description . "Which features?")
+                                          (items (anyOf . [((const . "Diffs")
+                                                            (title . "Diffs"))])))))))
+    (let* ((text (car bodies))
+           (body (substring-no-properties text)))
+      (should-not (string-match-p "Agent Question" body))
+      (should-not (string-match-p "Look" body))
+      (should-not (string-match-p "Extras" body))
+      (should (string-match-p
+               (concat "\n    1\\. Which theme\\?\n\n"
+                       "         (\\*) Light\n"
+                       "             Bright\\.\n")
+               body))
+      (should (string-match-p "\n    2\\. Which features\\?\n\n         \\[ \\] Diffs" body))
+      (should (eq (get-text-property (string-search "1. Which" body) 'font-lock-face text)
+                  'bold))
+      (should (equal (get-text-property (string-search "1. Which" body) 'wrap-prefix text)
+                     "       "))
+      (should (equal (get-text-property (string-search "(*) Light" body) 'wrap-prefix text)
+                     "             "))
+      (should (eq (get-text-property (string-search "Bright." body) 'font-lock-face text)
+                  'agent-shell-secondary)))))
 
 (provide 'agent-shell-elicitation-tests)
 

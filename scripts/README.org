@@ -7,8 +7,9 @@ From the agent-shell checkout, run:
 #+end_src
 
 This starts a separate =emacs -Q --batch= process.  It loads this checkout
-and the sibling =../shell-maker= checkout, prints their revisions and
-loaded library paths, and runs all rename tests from both repositories.
+and an upstream =shell-maker= checkout (version 0.98.5 or newer), prints
+their revisions and loaded library paths, and runs rename tests from both
+repositories.
 Any failed or skipped test makes the command fail.  Missing required
 workflow tests also make it fail.
 
@@ -20,11 +21,12 @@ and large configuration blocks do not require recursive traversal.
 Without =--init=, the tests bind =C-<return>= to =agent-shell-submit-override=
 and report that they used the fixture binding.
 
-The supported binding is one literal =define-key= form with three arguments:
-the keymap, the key, and a named command.  Forms with a =REMOVE= argument are
+The supported binding is one literal =define-key= form with three arguments,
+or one =use-package agent-shell= =:bind= entry under =:map agent-shell-mode-map=.
+Commands must be named, and =define-key= forms with a =REMOVE= argument are
 rejected.  The runtime report below checks the binding in an existing session.
 
-Use =--shell-maker /path/to/checkout= to select the companion checkout.
+Use =--shell-maker /path/to/checkout= to select the upstream checkout.
 Use =--acp /path/to/acp= to select an ACP source directory; otherwise the
 installed package supplies ACP.  =EMACS_BIN= selects the Emacs executable.
 The runner does not download dependencies or start a real agent.
@@ -51,18 +53,17 @@ observable state with a deadline rather than assuming immediate rendering.
 
 ** CI
 
-=buffer-renames.yml= runs the same command on Emacs 29.1 with the companion
-shell-maker fix pinned to =e5e5382d64c98efc8b66afe0b519a9b36cee52bc= and ACP
-pinned to =2959da5fa8657da17a78ac6ceef303a50e3e69de=.  This job requires
-zero skips.  The existing test workflow continues to check compatibility
-with upstream dependencies, where tests needing the companion fix may skip.
+=buffer-renames.yml= runs the same command on Emacs 29.1 with upstream
+shell-maker pinned to =6745635b4f5e62c3fe07a0f09b8dd4d92b79839d= and ACP
+pinned to =d88257acea098a4777366a42c177a27f0b2ca103=.  This job requires
+zero skips.  The existing test workflow also uses upstream dependencies.
 
 ** Checking an existing Emacs session
 
 Load =scripts/agent-shell-rename-runtime.el= manually, then run
 =M-x agent-shell-rename-runtime-report= from the affected shell.  The report
 shows loaded library paths, checkout revisions on disk, the current key
-binding, name synchronization, installed rename hook, buffer ownership,
+binding, name synchronization, buffer ownership,
 and process status.  It neither loads agent packages nor changes shell state.
 
 Checkout paths and revisions describe the files on disk.  Definitions

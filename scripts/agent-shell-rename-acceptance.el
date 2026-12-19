@@ -54,6 +54,28 @@
                     (push (car form) pending)))))))))
     (nreverse matches)))
 
+(defun agent-shell-rename-acceptance--use-package-bindings (form)
+  "Return Agent Shell C-<return> commands in a `use-package' FORM.
+
+For example, a `:bind' entry under `:map agent-shell-mode-map'
+of (\"C-<return>\" . my-command) returns (my-command)."
+  (let ((body (cddr form))
+        (commands nil))
+    (while (consp body)
+      (when (eq (car body) :bind)
+        (let ((entries (cadr body))
+              (map nil))
+          (while (consp entries)
+            (let ((entry (pop entries)))
+              (cond
+               ((eq entry :map) (setq map (pop entries)))
+               ((and (eq map 'agent-shell-mode-map)
+                     (consp entry)
+                     (equal (car entry) "C-<return>"))
+                (push (cdr entry) commands)))))))
+      (setq body (cdr body)))
+    (nreverse commands)))
+
 (defun agent-shell-rename-acceptance--binding (file)
   "Return FILE's Agent Shell C-<return> command, loading any local definition."
   (let* ((bindings
@@ -62,17 +84,29 @@
                   (and (eq (car form) 'define-key)
                        (eq (nth 1 form) 'agent-shell-mode-map)
                        (equal (nth 2 form) '(kbd "C-<return>"))))))
-         (command (pcase (nth 3 (car bindings))
-                    ((or `(function ,command) `(quote ,command))
-                     (and (symbolp command) command))))
+         (packages
+          (agent-shell-rename-acceptance--forms
+           file (lambda (form)
+                  (and (eq (car form) 'use-package)
+                       (eq (cadr form) 'agent-shell)))))
+         (commands
+          (append
+           (mapcar (lambda (binding)
+                     (when (= (length binding) 4)
+                       (pcase (nth 3 binding)
+                         ((or `(function ,name) `(quote ,name)) name))))
+                   bindings)
+           (apply #'append (mapcar #'agent-shell-rename-acceptance--use-package-bindings
+                                   packages))))
+         (command (car commands))
          (definitions
           (and (symbolp command) command
                (agent-shell-rename-acceptance--forms
                 file (lambda (form)
                        (and (eq (car form) 'defun)
                             (eq (nth 1 form) command)))))))
-    (unless (and (= (length bindings) 1) (= (length (car bindings)) 4) command)
-      (error "Expected one literal agent-shell C-<return> binding without REMOVE in %s" file))
+    (unless (and (= (length commands) 1) (symbolp command) command)
+      (error "Expected one literal agent-shell C-<return> binding in %s" file))
     (when (> (length definitions) 1)
       (error "Multiple definitions of %s in %s" command file))
     (when definitions
@@ -112,7 +146,7 @@
       (agent-shell-rename-acceptance--assert-source 'acp-fakes-make-client acp)
       (when (file-exists-p (expand-file-name ".git" acp))
         (agent-shell-rename-acceptance--revision (expand-file-name acp))))
-    (load (expand-file-name "tests/shell-maker-rename-tests.el" shell-maker) nil t)
+    (load (expand-file-name "tests/shell-maker-buffer-tests.el" shell-maker) nil t)
     (load (expand-file-name "tests/agent-shell-rename-tests.el" root) nil t)
     (if (string-empty-p init)
         (princ "C-<return>: agent-shell-submit-override (fixture binding; use --init to check yours)\n")
@@ -121,8 +155,9 @@
               (agent-shell-rename-acceptance--binding file))
         (princ (format "C-<return>: %s, extracted from %s\n"
                        agent-shell-rename-tests--steering-command file))))
-    (dolist (test '(shell-maker-rename-raw-buffer-keeps-process-test
-                    shell-maker-rename-streaming-output-test
+    (dolist (test '(shell-maker-buffer-test-submit-after-rename-buffer
+                    shell-maker-buffer-test-renamed-shell-ignores-name-reuse
+                    shell-maker-buffer-test-buffer-name-follows-rename
                     agent-shell-rename-raw-steering-test
                     agent-shell-rename-viewport-observers-see-current-process-test
                     agent-shell-rename-acceptance-submit-stream-test
@@ -134,12 +169,13 @@
                     agent-shell-rename-tooling-rejects-truncated-init-test
                     agent-shell-rename-tooling-large-init-test
                     agent-shell-rename-tooling-existing-command-test
+                    agent-shell-rename-tooling-use-package-binding-test
                     agent-shell-rename-tooling-rejects-unusable-binding-test
                     agent-shell-rename-tooling-runtime-ignores-autoloads-test
-                    agent-shell-rename-tooling-runtime-leaves-stale-shell-untouched-test))
+                    agent-shell-rename-tooling-runtime-leaves-renamed-shell-untouched-test))
       (unless (ert-test-boundp test)
         (error "Required acceptance test is missing: %s" test)))
-    (let ((stats (ert-run-tests-batch "^\\(agent-shell-rename-\\|shell-maker-rename-\\)")))
+    (let ((stats (ert-run-tests-batch "^\\(agent-shell-rename-\\|shell-maker-buffer-test-\\)")))
       (when (> (ert-stats-skipped stats) 0)
         (princ (format "FAIL: %d required tests were skipped\n" (ert-stats-skipped stats))))
       (let ((passed (and (zerop (ert-stats-completed-unexpected stats))
